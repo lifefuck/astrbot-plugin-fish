@@ -888,7 +888,10 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
         _gate = ""
         _q_ok = False
         _ambient = not (is_at or forced or is_follow)
-        if _ambient:
+        # judge 模式下这套旁观态打分器已经没人读了，每条约跑一次只换来一句
+        # 「接话质量 0.54 vs 门槛 0.62 -> 略过」，和判官结论并排打日志还容易被误读
+        _is_judge = str(self.cfg.get("decision_mode", "judge") or "judge").strip().lower() == "judge"
+        if _ambient and not _is_judge:
             _q_ok, _q_why = self._should_interject(gid, st, text, now, has_image, has_media, uid)
             if not _q_ok:
                 _gate = _q_why
@@ -973,9 +976,18 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
         if _ambient:
             _admit = _sd.ambient_admit(text, names=_admit_names, own_lines=_own_lines,
                                        answered=bool(_answered))
+        # 带图消息以前是「识图还在跑就先判」：21:15 那三条图 mode=看不见 判否，
+        # 5~7 秒后识图才成功回填（其实是初音和阿露），等于所有带图消息判定时都是瞎的。
+        # 这里最多等 8 秒：等到了就按识图结果判，等不到/失败仍按看不见处理
+        _img_desc = ""
+        if has_image and _is_judge and self.cfg.get("vision_enabled", True):
+            from .fish_core import vision_wait as _vw
+            _img_desc = await _vw.wait_desc(self._image_desc(gid, event), 8.0)
         # P3：媒体没读到内容 = 这条我根本不知道是什么。视频/文件本来就读不了；
         # 纯图（没配字）在识图之前也按「没看见」处理，别先回一句再赌识图能成
         _media_unseen = _unseen or ("图片" if (has_image and not (text or "").strip()) else "")
+        if has_image and _is_judge:
+            _media_unseen = "" if _img_desc else ("图片" if not (text or "").strip() else _media_unseen)
         _prose_1h = len([t for t in (getattr(st, "prose_times", ()) or ()) if now - t < 3600])
         _sig = _sd.Signals(
             group_id=str(gid), uid=str(uid), nick=nick, text=text or "", now=now,
@@ -1037,8 +1049,11 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
         _rescued = False
         _intent = None
         if _dmode == "judge":
+            _jtext = text or ""
+            if _img_desc:
+                _jtext = (_jtext + "（图里是：%s）" % _brief_vision(_img_desc)).strip()
             _jv = await self._judge_gate(
-                str(gid), st, str(uid), nick, text or "", now,
+                str(gid), st, str(uid), nick, _jtext, now,
                 is_at=bool(is_at), is_quote_bot=bool(is_quote_bot), is_wake=bool(forced),
                 is_follow=bool(is_follow), media_unseen=_media_unseen,
                 answered=bool(_answered), prose_1h=int(_prose_1h))
