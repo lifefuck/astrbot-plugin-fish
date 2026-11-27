@@ -377,9 +377,11 @@ class CommandsMixin:
 
         async def _stage(found_title: str) -> None:
             # 曲目一挑中就先报一声，剩下的下载上传要二三十秒。
-            # 报用户点的那个名字就好——站上的标题带一堆【无损音质】【4K】装饰，念出来很蠢
+            # 报用户点的那个名字就好——站上的标题带一堆【无损音质】【4K】装饰，念出来很蠢。
+            # 只留变量：《{title}》。原来前后那句「找到了…拉着呢」是固定播报，
+            # 每点一首说一遍，和客服话术没区别（固定套话池是机器人味的来源）
             hit["v"] = True
-            await svc.say(event, gid, f"找到了，《{title}》，拉着呢")
+            await svc.say(event, gid, f"《{title}》")
 
         try:
             ok = await svc.play(

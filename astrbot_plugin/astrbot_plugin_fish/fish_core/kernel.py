@@ -289,8 +289,7 @@ DEFAULTS = {
     "enabled": True,
     "enabled_groups": [],          # 群白名单，空 = 一个群都不生效
     "enabled_private_users": [],   # 私聊白名单，空 = 谁私聊都不理（主人始终放行）
-    "order_guard_enabled": True,   # 主动巡检群秩序：骂人/广告/套提示词就上报主人
-    "chat_min_gap_sec": 2,         # 对话延续时的最小间隔（防连珠炮，不是硬冷却）
+    "order_guard_enabled": True,   # 主动巡检群秩序：骂人/广告/套提示词就上报主人         # 对话延续时的最小间隔（防连珠炮，不是硬冷却）
     "judge_inline": True,
     "judge_skip_on_at": True,
     "multi_turn_contexts": True,
@@ -335,8 +334,7 @@ DEFAULTS = {
     "scheduler_default_silent": True,
     "rate_guard_enabled": True,        # 发言率闸（占比 + 连续 + 主动冷却）
     "rate_window_sec": 600,            # 发言率统计窗口
-    "rate_window_msgs": 50,            # 窗口条数上限，先到者为准
-    "proactive_gap_sec": 90,           # 主动发言之后至少隔多久才允许下一次
+    "rate_window_msgs": 50,            # 窗口条数上限，先到者为准           # 主动发言之后至少隔多久才允许下一次
     # 热聊插话档：两人一来一回时收件人分会被「A↔B在聊」扣到 0，卡话题那档又只认问句，
     # 于是群里越热闹它越插不上（实测 13 分钟零发言）。这一档不看问句，只看热度和自己沉默了多久。
     "warm_chat_enabled": True,
@@ -450,9 +448,14 @@ DEFAULTS = {
     # --- 刹车（老仓库的 /off、禁言短路、刷屏闸）---
     "owner_qq": "",                # 主人 QQ：/off /on /memes 这类指令的主人也放行
     "bot_ban_guard": True,         # 机器人在禁言期不跑模型，省 token
-    "density_guard": True,         # 两分钟里主动说过两条就不再主动开口
+    "decision_mode": "judge",
+    "judge_threshold": 0.6,
+    "judge_timeout": 30,
+    "judge_attempts": 3,
+    "judge_provider": "",
+    "energy_cost": 0.1,
+    "energy_recover": 0.02,         # 每分钟恢复的能量（0.02 = 说一句歇 5 分钟）
     "density_window_sec": 120,
-    "density_limit": 2,
     # --- 自然语言管理（老仓库 handlers/actions.py 的处置段）---
     "admin_actions_enabled": True,
     # --- 云崽白名单联动 ---
@@ -765,6 +768,9 @@ class GroupState:
     # 还没发出去的草稿（每群一份，后到的覆盖先到的）。只在内存，重启丢掉是对的
     draft: dict = field(default_factory=dict)
     interject_times: deque = field(default_factory=lambda: deque(maxlen=40))
+    # 主动发言时间戳（不是被叫、不是追问、不是点歌这类功能流程）。
+    # 每小时 6 条的上限只认这一列：被点名必须应声，不该占配额
+    prose_times: deque = field(default_factory=lambda: deque(maxlen=80))
     # 免@追问窗口：被 @ 或被戳之后，这个人在几分钟内继续说话不用再 @。
     # 三个字段必须一起看：uid 决定「谁」还有特权，until 决定「到什么时候」，
     # left 防止一句 @ 换来无限连击。

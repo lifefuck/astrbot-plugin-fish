@@ -1028,6 +1028,26 @@ class FishMemoryEngine:
             conn.commit()
             return {"id": cur.lastrowid, "repeat": 1}
 
+    def recent_said_texts(self, group_id: str, hours: float = 24.0,
+                          limit: int = 80) -> list:
+        """近 N 小时自己发出去的原话（新到旧），给出口的复读闸用。
+
+        来源是 fish_turn_logs.reply_text：那是「确实回过一句」的回合记录，
+        重启也不丢。跟 st.recent_bot 互补——后者只有内存、开机就空。
+        """
+        since = time.time() - float(hours) * 3600.0
+        try:
+            with self._conn() as conn:
+                rows = conn.execute(
+                    "SELECT reply_text FROM fish_turn_logs "
+                    "WHERE group_id=? AND ts>=? AND reply_text!='' "
+                    "ORDER BY ts DESC LIMIT ?",
+                    (str(group_id), since, int(limit))
+                ).fetchall()
+        except Exception:
+            return []
+        return [str(r["reply_text"] or "") for r in rows if str(r["reply_text"] or "").strip()]
+
     def said_repeats(self, group_id: str, to_id: str, topic: str,
                      within_days: float = 7.0) -> Tuple[int, str]:
         """查「这件事跟这个人说过几次」，返回 (次数, 上次原话摘要)。"""

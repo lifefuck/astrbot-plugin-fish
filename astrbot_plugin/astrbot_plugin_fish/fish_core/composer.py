@@ -302,7 +302,11 @@ def build_user_prompt(
 
 def anti_repeat_hint(recent_bot_replies: list[str]) -> str:
     """把刚说过的几句摆回模型面前当负样本，比堆「禁止词表」有效。"""
-    recent = [r for r in (recent_bot_replies or []) if r][-4:]
+    # R5：4 条 → 8 条，且短于 8 字的自己原话不进负样本。
+    # 「嗯」「确实」这种短话摆回去，模型学的不是「别这么说」，而是「我平时就这么说话」，
+    # 反倒喂出了新的口癖。只把有内容的长句当负样本
+    _all = [r for r in (recent_bot_replies or []) if r]
+    recent = [r for r in _all if len(str(r).strip()) >= 8][-8:]
     if not recent:
         return ""
     return "【你刚在群里说过这些话，别原样重复，换个说法】：\n" + "\n".join(f"- {r}" for r in recent)

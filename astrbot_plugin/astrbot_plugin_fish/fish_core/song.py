@@ -142,7 +142,9 @@ class SongService:
         if size_mb < 1.5:
             return
         try:
-            await self.say(event, gid, f"下好了，{size_mb:.1f}MB，正往群里传，等半分钟")
+            # 只留变量（文件大小）：原来那句「下好了…正往群里传，等半分钟」是固定播报，
+            # 大文件必说、每次一模一样，固定套话池是机器人味的来源
+            await self.say(event, gid, f"{size_mb:.1f}MB")
         except Exception as e:
             # 进度提示失败不能连累点歌本身：发不出去就静默继续
             logger.debug("[fish] 点歌进度提示没发出去：%s", e)

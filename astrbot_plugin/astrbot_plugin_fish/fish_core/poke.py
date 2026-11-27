@@ -170,7 +170,9 @@ class PokeMixin:
         超时窗口内最近发言没变化就补一句本地短句，保证这一戳不是石沉大海。
         """
         timeout = float(self.cfg.get("poke_model_timeout_sec", 12) or 12)
-        pool = self.cfg.get("poke_fallback_pool") or list(poke_context.FALLBACK_POOL)
+        # 兜底句池已删（见 poke_context.pick_fallback）：这里不再读配置里的池子，
+        # 直接给空元组，取到的永远是空串 → 超时就静默，不补固定套话
+        pool = ()
         before_n = len(st.recent_bot)
         before_ts = float(getattr(st, "last_bot_reply_ts", 0) or 0)
 
@@ -183,6 +185,10 @@ class PokeMixin:
                 return
             said = [t for t in st.recent_bot if t]
             picked = _pick_poke(said, pool)
+            if not picked:
+                # 没有兜底句就不发：超时静默，比补一句「别戳」更像真人
+                logger.info("[fish] 戳一戳模型 %.0fs 没出话，兜底已关，静默", timeout)
+                return
             try:
                 bot = getattr(event, "bot", None)
                 payload = ({"user_id": int(uid), "message": picked} if gid == "private"

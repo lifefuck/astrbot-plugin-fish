@@ -177,7 +177,10 @@ async def do_ban(bot, gid: str, sender_id: str, nick_map: dict, at_ids: list,
     secs, rest = parse_duration(text)
     target = resolve_target(rest, nick_map, at_ids)
     if not target:
-        return "禁谁啊，说个名字"
+        # 谁说了一句「禁言」没说禁谁：这时候补一句固定套话（原「禁谁啊，说个名字」）
+        # 就是替自己挖坑——同一句在群里出现第二次，谁都知道是机器人。
+        # 返回空让调用方（main.py 的 `if acted:`）当没发生，留给正常聊天去接
+        return ""
     qq, nick = target
     if qq == AMBIGUOUS:
         return f"群里叫「{nick}」的不止一个，@ 一个再说话"

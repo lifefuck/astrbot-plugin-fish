@@ -31,6 +31,7 @@ from astrbot.core.message.components import At, AtAll, Image, Plain, Poke, Reply
 
 from .kernel import *  # noqa: F401,F403
 from . import huoren
+from . import repeat_guard
 
 # 出口最后一道标签闸。前面每一步剥标签都有「整句剥空就回退原文」的分支，
 # 实测 [REPORT:广告|拉人] [QUOTE:123] [画图:…] 都这么原样进过群。
@@ -116,16 +117,30 @@ class RespondMixin:
                 self.log_event("presence", gid, "[在场:%s]" % scene, who=nick,
                                why=getattr(intent, "reason", ""))
                 event.set_result(MessageEventResult(chain=[Image.fromBase64(b64)]))
+                self._mark_bubble(gid)
                 return True
             if short:
                 presence.mark(gid, short)
                 self.log_event("presence", gid, short, who=nick,
                                why=getattr(intent, "reason", ""))
                 event.set_result(MessageEventResult(chain=[Plain(short)]))
+                self._mark_bubble(gid)
                 return True
         except Exception as e:
             logger.debug("[fish] 在场发送失败：%s", e)
         return False
+
+    def _mark_bubble(self, gid: str) -> None:
+        """在场也算一个气泡：P2 判「上一条之后群里有人说话没」时它必须占位。
+
+        以前在场完全绕过记账，于是「嗯」完紧接着还能再接一句，群里看到两连发。
+        """
+        try:
+            st = self._state(gid)
+            st.msgs_since_bot = 0
+            st.prose_times.append(time.time())
+        except Exception as e:
+            logger.debug("[fish] 在场记账失败：%s", e)
 
     async def _typing_gate(self, event, meta) -> bool:
         """出口前的最后一道：按字数等一会儿，再确认这句话还该不该发。
@@ -715,16 +730,45 @@ class RespondMixin:
         except Exception as e:
             logger.debug("[fish] 复读闸异常：%s", e)
 
+        # 2.95 复读闸（P4）：不重复别人、也不重复自己。
+        # 措辞层只能在这儿拦——模型换个语气再说一遍「然后呢」，判官看不出来，
+        # 群里一眼就是复读机。命中就整条不发，宁可这轮沉默
+        try:
+            _recent_own = list(getattr(st, "recent_bot", ()) or ())[-40:]
+            try:
+                _recent_own += self.memory.recent_said_texts(gid, hours=24.0, limit=60)
+            except Exception as e:
+                logger.debug("[fish] 取近一天自己说过的话失败（只用内存里那几条）：%s", e)
+            _dup, _dup_why = repeat_guard.check(
+                text, trigger=str(meta.get("text") or ""), recent=_recent_own, cfg=self.cfg)
+            if _dup:
+                logger.info("[fish] 群 %s 复读闸拦住（%s），这句不发：%r",
+                            gid, _dup_why, text[:40])
+                self.log_event("empty", gid, text[:40], who=meta.get("nick", ""),
+                               why="复读·%s" % _dup_why)
+                event.set_result(MessageEventResult(chain=[]))
+                event.stop_event()
+                self._release_claim(st, _tok)
+                return
+        except Exception as e:
+            logger.debug("[fish] 复读闸异常（不影响发送）：%s", e)
+
         # 3. 拆条：太长就分成 2~3 条，剩下的放到 on_sent 里隔一会儿再发（像人连发）
         now = time.time()
         final = text
         parts = [final]
         max_parts = int(self.cfg.get("split_max_parts", 3) or 3)
+        # P2 一回合只发一条：拆条、逗号拆条、错别字补正全都不做。
+        # 一次触发最终就一个气泡，剩下的意思宁可砍掉——「连发」九成来自这一层
+        # R2 一回合一条是硬约束，不看配置：一次触发只有一个气泡。
+        # 拆条器/逗号拆/错别字补正三条路都在下面被这道闸短路
+        _one_shot = True
+        max_parts = 1
         # 3.0 逗号拆条（搬 dsh-human）：26 字以内按第一个合格逗号拆成两条，
         # 0.7 概率——100% 都拆就成了新的机器规律。跟 fish 原有拆条不冲突：
         # 一个管短句的一口气，一个管长句的超长，两边上限都是 2 条
         _pre: list[str] = []
-        if self.cfg.get("human_comma_split", True):
+        if not _one_shot and self.cfg.get("human_comma_split", True):
             try:
                 _pre = humanize.humanize_split(text)
             except Exception as e:
@@ -732,7 +776,7 @@ class RespondMixin:
         if len(_pre) == 2:
             parts = _pre
             max_parts = 2
-        elif self.cfg.get("split_enabled", True):
+        elif not _one_shot and self.cfg.get("split_enabled", True):
             # 心境参与条数上限：情绪低落/犯困时只发两条，兴致高才三条。
             # 之前这里写死配置值，affect.profile() 算了却没人用，等于白算
             max_parts = int(self.cfg.get("split_max_parts", 3) or 3)
@@ -764,7 +808,7 @@ class RespondMixin:
         # 「打错了，是X」。只在单条时做——已经拆成两条了还补第三条自我更正，
         # 就碎成三截了，比不错字更假。做完再进下面的长度闸和图/表情包
         try:
-            if self.cfg.get("huoren_typo_enabled", True) and parts:
+            if not _one_shot and self.cfg.get("huoren_typo_enabled", True) and parts:
                 _parts2, _corr = huoren.humanize_parts(
                     parts,
                     typo_rate=float(self.cfg.get("huoren_typo_rate", 0.06) or 0),
@@ -777,6 +821,11 @@ class RespondMixin:
                     logger.info("[fish] 群 %s 造了个错别字：%r", gid, parts[0][:24])
         except Exception as e:
             logger.debug("[fish] 毛边失败：%s", e)
+        # P2 一回合一条的兜底：上面几道工序任何一个多吐出一截，这里一律并回一条。
+        # 合成一条而不是丢掉，是因为碎片本来就是同一句话的断句
+        if _one_shot and len(parts) > 1:
+            logger.info("[fish] 群 %s 一回合一条：%d 段并成一条", gid, len(parts))
+            parts = ["".join(p for p in parts if (p or "").strip())]
         # 记账/上下文里记「群里真正看到的那几条」，别再拿没去过句号的原文
         if parts:
             final = "".join(parts)
@@ -862,6 +911,8 @@ class RespondMixin:
         event.set_extra("fish_account", {
             "gid": gid, "sk": gid, "now": now, "final": final,
             "reason": meta.get("reason", ""), "nick": meta.get("nick", ""),
+            # 优先级决定这句算不算「主动发言」：0/1 = 主动，2/3 = 别人叫的
+            "prio": int(meta.get("prio", 3) or 0),
             "follow": bool(meta.get("follow")), "meme": 1 if meme_b64 else 0,
             "parts": len(parts), "gid_real": meta["gid"], "uid": meta["uid"],
             "text": meta["text"],
@@ -898,6 +949,10 @@ class RespondMixin:
             if str(acct.get("reason") or "").startswith("主动接话"):
                 # 配额和密度闸只认「真的发出去了」的插话
                 st.interject_times.append(now)
+            if int(acct.get("prio", 3) or 0) <= 1:
+                # P2 每小时 6 条的配额只数「不是被叫的」那些。
+                # 被 @/引用/追问/点歌都不占额度——人点了名必须应声
+                st.prose_times.append(now)
             if acct.get("follow"):
                 # 追问窗口的次数在真正回出去时才扣，不然一次生成失败就白扣一条
                 st.follow_left = max(0, st.follow_left - 1)

@@ -21,18 +21,14 @@ def check(name, cond, detail=""):
         print(f"FAIL {name} {detail}")
 
 
-# 1 兜底池不超过 5 句
-check("兜底池 <=5", len(poke_context.FALLBACK_POOL) <= 5, str(len(poke_context.FALLBACK_POOL)))
-check("兜底池非空", len(poke_context.FALLBACK_POOL) >= 1)
+# 1 兜底句池已删（R4）：超时静默，不再补固定套话
+check("兜底池已删", not hasattr(poke_context, "FALLBACK_POOL"))
+check("兜底恒为空串", poke_context.pick_fallback([]) == "",
+      repr(poke_context.pick_fallback([])))
+check("说过话也返回空", poke_context.pick_fallback(["手欠", "别戳"]) == "")
 
-# 2 兜底会避开最近说过的
-recent = [poke_context.FALLBACK_POOL[0], poke_context.FALLBACK_POOL[1]]
-picked = poke_context.pick_fallback(recent)
-check("兜底避开刚说过的", picked not in recent, picked)
-check("全都说过也能出话", bool(poke_context.pick_fallback(list(poke_context.FALLBACK_POOL))))
-
-# 3 自定义池生效（配置覆盖）
-check("自定义池生效", poke_context.pick_fallback([], ["只此一句"]) == "只此一句")
+# 2 配置里塞池子也不补话：看着像人话的那几句，第二遍就露馅
+check("配置给池子也不出话", poke_context.pick_fallback([], ["只此一句"]) == "")
 
 # 4 模型 prompt：纯手欠
 info = {"pending": "", "timeline": ["甲：今天好热"], "quiet_min": 5}

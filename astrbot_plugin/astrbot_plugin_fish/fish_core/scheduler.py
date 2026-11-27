@@ -335,11 +335,15 @@ def schedule(sig: Any, cfg: Optional[Dict[str, Any]] = None, *, decision: Any = 
     # 热聊档：判定链已经说「这条能接」，只是被收件人分/问句条件挡住
     warm_ok, warm_why = ((False, "在跟别人说话") if _to_other
                          else warm_chat(rows, now, cfg))
+    # P1 默认不说话：热聊插话不属于「三种开口理由」里的任何一个，除非这条确实
+    # 在聊鱼那个小圈子的事（叫它名字/接着它刚说的）。以前这一档只要求「群够热+
+    # 它沉默够久」，于是它对着两个人的私聊话题硬插一句，一天 79 条就这么来的
+    _circle = str(getattr(sig, "ambient_admit", "") or "") == _sd.ADMIT_CIRCLE
     if ok and add >= _ADD_MIN_STALL:
         trigger, why = "stall", stall_why
     elif want_help and add >= _ADD_MIN_HELP:
         trigger, why = "help", "明确求助"
-    elif warm_ok and not _hard_blocked(d.reason or ""):
+    elif warm_ok and _circle and not _hard_blocked(d.reason or ""):
         # 以前这里还有 `and not denied`，而 denied 对「没点名鱼」的普通群聊几乎恒为 True，
         # 于是热聊档形同虚设（16:34 那场 67 条回放 warm 0 触发）。热聊档存在的意义就是
         # 「没人点名但聊得热、鱼可以搭一句」，只靠 warm_chat 自己的门槛（沉默≥180s、
@@ -372,6 +376,17 @@ def schedule(sig: Any, cfg: Optional[Dict[str, Any]] = None, *, decision: Any = 
                       mode=d.mode, priority=d.priority, intent_id=iid, trigger="-")
 
     # 4) 触发成立，再过发言率。连续发言先判：理由比「冷却剩几秒」更好懂
+    # P2 一回合一条：不管哪条路翻案（卡话题/求助），自己上一条之后群里没人说话
+    # 就不许再发——翻案是本单里最容易被「救场」名义放行的连发口子
+    if (cfg or {}).get("one_shot_enabled", True):
+        if int(getattr(sig, "msgs_since_bot", 1) or 0) <= 0:
+            return Intent(speak=False, tier=TIER_SILENT, reason="上一条之后群里还没人说话",
+                          mode=d.mode, priority=d.priority, intent_id=iid, trigger=trigger)
+        _cap_hour = int(_num(cfg, "interject_hourly_cap", 6))
+        if _cap_hour > 0 and int(getattr(sig, "prose_1h", 0) or 0) >= _cap_hour:
+            return Intent(speak=False, tier=TIER_SILENT,
+                          reason="主动发言已到每小时 %d 条" % _cap_hour,
+                          mode=d.mode, priority=d.priority, intent_id=iid, trigger=trigger)
     trail = trailing_bot_turns(rows)
     if (cfg or {}).get("rate_guard_enabled", True) and trail >= 2:
         return Intent(speak=False, tier=TIER_SILENT,

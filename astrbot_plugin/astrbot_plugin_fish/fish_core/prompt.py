@@ -194,7 +194,8 @@ class PromptMixin:
             try:
                 _tp = fish_memory.topics_of(text or "")
                 _n, _last = self.memory.said_repeats(gid, uid, _tp)
-                _warn = int(self.cfg.get("memory_said_repeat_warn", 2) or 2)
+                # R5：2 次 → 1 次。说过一次就该知道，第二次开口再讲一遍就是复读
+                _warn = int(self.cfg.get("memory_said_repeat_warn", 1) or 1)
                 if _n >= _warn and _last:
                     memory_lines.insert(0, 
                         f"【这事你已经跟他说过 {_n} 次了（上次：「{_last[:30]}」）："
@@ -266,10 +267,19 @@ class PromptMixin:
         elif len(window) > size:
             window = window[-size:]
         timeline = []
+        _bot_lines = 0
         for m in window:
             # 我的话可能是拆条后的两段，直接塞进去会多出没署名的半行，
             # 模型会当成另一个人接的话
             _t = " ".join(str(m["text"]).split())
+            # R5：自己说过的短话（<8 字）不进时间线，且自己的话最多留最近 2 句。
+            # 「嗯」「喏」摆在时间线里，等于给模型示范「我平时就这么敷衍」
+            if m.get("me"):
+                if len(_t) < 8:
+                    continue
+                _bot_lines += 1
+                if _bot_lines > 2:
+                    continue
             timeline.append(f"{m['who']}：{_t}")
 
         _multi = bool(self.cfg.get("multi_turn_contexts", True))

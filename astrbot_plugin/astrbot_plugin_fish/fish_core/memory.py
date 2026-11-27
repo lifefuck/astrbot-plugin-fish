@@ -216,6 +216,16 @@ class MemoryMixin:
                         if seen == keep:
                             ctx = ctx[i:]
                             break
+        # R5 去污染：assistant 轮（它自己说过的话）只留最近 2 条，短于 8 字的一条都不留。
+        # bot 的原话全量进上文，模型就照着自己的旧话学：说过一次「手欠是吧」，
+        # 之后就到处「手欠是吧」。负样本够用就行，摆得越多越像复读机
+        _asst = [i for i, m in enumerate(ctx) if m.get("role") == "assistant"]
+        _drop = set(_asst[:-2]) if len(_asst) > 2 else set()
+        for i in _asst:
+            if len(str(ctx[i].get("content") or "").strip()) < 8:
+                _drop.add(i)
+        if _drop:
+            ctx = [m for i, m in enumerate(ctx) if i not in _drop]
         return ctx
 
     def _thin_context(self, st: "GroupState", text: str) -> str:

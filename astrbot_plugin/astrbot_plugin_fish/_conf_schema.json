@@ -62,12 +62,6 @@
     "default": 5,
     "hint": "被@/被骂/唤醒也要过这条冷却，只是比追问窗口的更短。"
   },
-  "chat_min_gap_sec": {
-    "type": "int",
-    "description": "对话延续最小间隔（秒）",
-    "hint": "120 秒硬冷却只管「主动插嘴」；同一个人接着聊、直呼外号、主人开口都只受这个间隔限制。设 0 = 不限。",
-    "default": 2
-  },
   "interject_desire": {
     "description": "主动接话意愿",
     "type": "float",
@@ -82,19 +76,19 @@
   "interject_hourly_cap": {
     "description": "每小时主动插话上限",
     "type": "int",
-    "default": 8,
+    "default": 6,
     "slider": {
       "min": 0,
       "max": 40,
       "step": 1
     },
-    "hint": "被 @ 回话不受这个上限约束。"
+    "hint": "每小时主动发言上限（被点名、被引用、追问窗口、点歌都不占额度）。"
   },
   "interject_cooldown_sec": {
     "description": "主动接话硬冷却（秒）",
     "type": "int",
-    "default": 120,
-    "hint": "刚说完话这段时间内绝不再主动插嘴，防霸屏。"
+    "default": 90,
+    "hint": "主动开口的硬冷却：刚说完这句，90 秒内不再主动开口。被 @ / 引用 / 追问不在此列（人点了名必须应声）。"
   },
   "follow_window_sec": {
     "type": "int",
@@ -293,11 +287,6 @@
     "type": "bool",
     "default": true,
     "description": "机器人被禁言时不调模型（照样收得到消息，白烧 token）"
-  },
-  "density_guard": {
-    "type": "bool",
-    "default": true,
-    "description": "刷屏闸：两分钟内主动说过 N 条就不再主动搭腔（被 @ 不受限）"
   },
   "split_enabled": {
     "description": "长回复拆条",
@@ -1155,5 +1144,87 @@
     "type": "bool",
     "default": true,
     "hint": "只在你确实同时跑云崽、且上面路径填对了的时候才开。"
+  },
+  "speak_default_silent": {
+    "description": "默认不说话（P1）",
+    "type": "bool",
+    "default": true,
+    "hint": "只有三种情况开口：被点名/引用/追问、一个问全群还没人答的问题、明显说给它那个小圈子的。其余一律沉默（一字消息、别人的招呼、它不在的话题）。关掉 = 回到旧的「够热就插一句」。"
+  },
+  "one_shot_enabled": {
+    "description": "一回合只发一条（P2）",
+    "type": "bool",
+    "default": true,
+    "hint": "关掉拆条/逗号拆条/错别字补正，一次触发出一个气泡；并且自己上一条之后群里没人说话就绝不补刀。"
+  },
+  "repeat_guard_enabled": {
+    "description": "复读闸（P4）",
+    "type": "bool",
+    "default": true,
+    "hint": "发出去之前比对：和对方这句几乎一样、或和 24 小时内自己说过的近似重复，整条不发。短句按套话算——用过一次就停。"
+  },
+  "self_repeat_sim": {
+    "description": "复读判定相似度",
+    "type": "float",
+    "default": 0.8,
+    "slider": {
+      "min": 0.5,
+      "max": 1,
+      "step": 0.05
+    },
+    "hint": "字符 2-gram Jaccard。低于 0.8 会把「差不多意思的另一句」也拦掉。"
+  },
+  "self_repeat_short_chars": {
+    "description": "套话短句阈值(字)",
+    "type": "int",
+    "default": 8,
+    "slider": {
+      "min": 2,
+      "max": 20,
+      "step": 1
+    },
+    "hint": "这个长度以内（含）的回复按套话处理：24 小时内出现过就拦。"
+  },
+  "decision_mode": {
+    "type": "string",
+    "description": "判定层版本",
+    "hint": "judge = 一个判官五维打分（默认）；legacy = 旧的六层判定，只在判官出问题时临时切回，平时别动",
+    "default": "judge"
+  },
+  "judge_threshold": {
+    "type": "float",
+    "description": "判官阈值",
+    "hint": "五维加权和 ≥ 这个数才开口。0.6 = 相关性/收件人/新信息/时机/风险综合及格。宁可少说，别为热闹把它调低",
+    "default": 0.6
+  },
+  "judge_timeout": {
+    "type": "int",
+    "description": "判官超时（秒）",
+    "hint": "单次调用超时，超了就按「不说」处理（失败一律闭嘴）",
+    "default": 30
+  },
+  "judge_attempts": {
+    "type": "int",
+    "description": "判官重试次数",
+    "hint": "输出不是合法 JSON 或分数越界时重试的总次数（含首次），用完还不行就不说",
+    "default": 3
+  },
+  "judge_provider": {
+    "type": "string",
+    "description": "判官用哪个模型",
+    "hint": "留空 = 跟主模型同一个 provider；灰度时可单独钉一个便宜的，不影响主模型",
+    "default": ""
+  },
+  "energy_cost": {
+    "type": "float",
+    "description": "每说一句耗多少能量",
+    "hint": "能量池满 1.0，说一句扣这个数，按时间自动回。这是替代三套冷却/配额的唯一速率控制",
+    "default": 0.1
+  },
+  "energy_recover": {
+    "type": "float",
+    "description": "能量每分钟恢复",
+      "hint": "0.02 = 说一句要歇 5 分钟，池子空了一小时才回满。调大 = 更爱说话，调小 = 更闷",
+    "default": 0.02
   }
 }

@@ -40,6 +40,11 @@ MODE_ABUSE = "被骂"
 MODE_FOLLOW = "追问窗口"
 MODE_PROACTIVE = "主动插话"
 
+# P1 的三种开口理由（也是唯一三种）。字符串会进日志，别随手改字
+ADMIT_NAMED = "点名"
+ADMIT_GROUP_Q = "全群问题·没人答"
+ADMIT_CIRCLE = "说给小圈子"
+
 
 @dataclass
 class Signals:
@@ -108,6 +113,20 @@ class Signals:
     peer_bot: bool = False
     quiet_hours: bool = False
 
+    # —— P1 默认不说话：空气里的这句凭什么开口（空串 = 没有理由，闭嘴） ——
+    # 由 main.build_ambient_admit() 填，只认三种：点名 / 全群问题没人答 / 说给小圈子
+    ambient_admit: str = ""
+
+    # —— P2 一回合只发一条 ——
+    # 自己上一条之后群里过了几条人话（0 = 还没人接）。默认 1：走到判定的这条
+    # 本身已经记进时间线了，不该让「空状态」把第一句正常话也拦掉
+    msgs_since_bot: int = 1
+    prose_1h: int = 0            # 近 1 小时「不是被叫」的发言条数，配额用
+
+    # —— P3 看不见的不认 ——
+    # 非空 = 这条带的媒体没读到内容（"图片"/"视频"/"文件"），语义上「我没看见」
+    media_unseen: str = ""
+
 
 @dataclass
 class SpeakDecision:
@@ -152,6 +171,62 @@ def bypass(dec_reason: str, kind: str) -> SpeakDecision:
     """三条前置旁路的统一出口：明确登记，不许静默 return。"""
     return SpeakDecision(speak=False, reason=dec_reason, bypass=kind,
                          notes={"有意旁路": kind})
+
+
+# —— P1 判定用的词表：宁窄不宽，宽一个词就多一堆「它怎么又说话了」 ——
+_ASK_MARKS = ("?", "？", "吗", "呢", "怎么", "为什么", "为啥", "什么", "哪个", "哪里",
+              "谁", "多少", "能不能", "有没有", "咋", "帮我看", "求个", "有没有人")
+# 一听就是在问全群：这几句的主语是「你们/大家」，或者压根没有主语
+_GROUP_WORDS = ("有人", "谁", "大家", "各位", "有没有人", "谁能", "谁会", "求推荐", "求个")
+
+
+def _bigrams_of(s: str) -> set:
+    s = "".join(ch for ch in str(s or "") if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+    if len(s) < 2:
+        return {s} if s else set()
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def ambient_admit(text: str, *, names=(), own_lines=(), answered: bool = False,
+                  song_request: bool = False) -> str:
+    """空气里的这句话凭什么让鱼开口。返回准入理由，空串 = 不许开口。
+
+    只认三种（和任务单一一对应，别在这里加第四种）：
+      ① 点名 —— 走优先级链，这里不重复判（但喊名字也算，见下）
+      ② 一个问全群的问题、还没人答、只有它答得上（点歌 / 事实题）
+      ③ 明显是说给它那个小圈子的：叫它名字、接着它刚说的那句在聊
+
+    特意不认的：一字消息、别人之间的招呼、「哈哈哈」这种空气、它不在的话题。
+    拿不准就不说——漏接一句没人怪它，硬接一句全群都看得出来。
+    """
+    t = str(text or "").strip()
+    if not t:
+        return ""
+
+    # ③ 叫它名字。单字名（「鱼」）只在句首或整句很短时算，不然「金鱼」「鱼香肉丝」全中
+    for n in names or ():
+        n = str(n or "").strip()
+        if not n:
+            continue
+        if len(n) >= 2 and n in t:
+            return ADMIT_CIRCLE
+        if len(n) == 1 and (t.startswith(n) or len(t) <= 6) and n in t:
+            return ADMIT_CIRCLE
+
+    # ③ 接着它刚说的那句在聊：至少两个 2-gram 撞上，才不是碰巧同词
+    for line in own_lines or ():
+        if len(_bigrams_of(t) & _bigrams_of(line)) >= 2:
+            return ADMIT_CIRCLE
+
+    # ② 点歌这类只有它办得到的：歌是它放的，别人答不了
+    if song_request:
+        return ADMIT_GROUP_Q
+
+    # ② 问全群、还没人答。有人已经答了就不补刀（answered 由调度器同一口径给）
+    if not answered and len(t) >= 4 and any(k in t for k in _ASK_MARKS):
+        if any(w in t for w in _GROUP_WORDS) or t.endswith(("？", "?")):
+            return ADMIT_GROUP_Q
+    return ""
 
 
 def decide(sig: Signals, cfg: Optional[Dict[str, Any]] = None) -> SpeakDecision:
@@ -205,8 +280,10 @@ def decide(sig: Signals, cfg: Optional[Dict[str, Any]] = None) -> SpeakDecision:
     # 追问窗口内，结果「话题相邻（S_NEAR）」这档分数再高也永远进不来。
     # 插话闸已放行（sig.interject_ok）时整道跳过：它已经按质量分/时机/按人冷却/
     # 小时配额判过一遍「这句值不值得接」，这里再问「有人叫你吗」等于只许当应答机。
+    # R6：这里以前有 `and not sig.interject_ok` —— 质量分一过就跳过收件人闸，
+    # 等于给自己开了第二个判官。已删除：收件人闸对所有路径一视同仁
     if (cfg.get("addressee_guard_enabled", True) and prio < PRIO_CALLED
-            and not abused_ok and not sig.interject_ok):
+            and not abused_ok):
         hard = _cfg_num(cfg, "addressee_hard_threshold", 70, notes)
         gray = _cfg_num(cfg, "addressee_gray_threshold", 40, notes)
         sc = int(sig.addressee_score)
@@ -225,6 +302,28 @@ def decide(sig: Signals, cfg: Optional[Dict[str, Any]] = None) -> SpeakDecision:
     # ---------- 1.5 旁观态准入：由 interject 打分器给的结论，只压主动路径 ----------
     if prio <= PRIO_PROACTIVE and (sig.ambient_gate_blocked or "").strip():
         return SpeakDecision(False, sig.ambient_gate_blocked, mode=mode, priority=prio, notes=notes)
+
+    # ---------- 1.55 P1 默认不说话：说不出「凭什么开口」就闭嘴 ----------
+    # 只有三种情况能进：被点名/引用/追问（prio ≥ FOLLOW，已在优先级里）、
+    # 一个问全群还没人答的问题、明显说给它那个小圈子的。
+    # 一字消息、别人之间的招呼、它不在的话题全部落到这里——拿不准就不说。
+    # 这条放在密度/冷却之前判：理由先讲「不该开口」，再讲「说太多了」
+    if prio <= PRIO_PROACTIVE and cfg.get("speak_default_silent", True):
+        admit = (sig.ambient_admit or "").strip()
+        if not admit:
+            return SpeakDecision(False, "默认不说（没点名·没说给小圈子·不是没人答的全群问题）",
+                                 mode=mode, priority=prio, notes=notes)
+        notes["准入"] = admit
+
+    # ---------- 1.58 P3 看不见的不认 ----------
+    # 图/语音/文件没读到内容 = 这条我根本不知道是什么。除了被直接问到这张图
+    # （prio ≥ CALLED，主流程会回一句「没看到」），一律不接。
+    # 以前「带图」在质量分里是加分项，于是对着没看清的图也能凑够门槛回一句「嗯」
+    if (sig.media_unseen or "").strip():
+        if prio < PRIO_CALLED:
+            return SpeakDecision(False, "看不见不接（%s没读到内容）" % sig.media_unseen,
+                                 mode=mode, priority=prio, notes=notes)
+        notes["看不见但被点名"] = sig.media_unseen
 
     # ---------- 1.6 裸 @ 的去重：刚应过就不再应 ----------
     if prio >= PRIO_CALLED and sig.empty and sig.replied_recently:
@@ -261,6 +360,24 @@ def decide(sig: Signals, cfg: Optional[Dict[str, Any]] = None) -> SpeakDecision:
         if cap and sig.recent_replies >= cap:
             return SpeakDecision(False, "追问窗口内已说 %d 条（上限 %d）" % (sig.recent_replies, cap),
                                  mode=mode, priority=prio, notes=notes)
+
+    # ---------- 4.6 P2 一回合只发一条 ----------
+    # 三条一起管：① 自己上一条之后群里还没人说话 → 不许再发（连发归零的直接手段）；
+    # ② 主动发言最短间隔 90 秒；③ 主动发言每小时 6 条封顶。
+    # 被 @ / 引用 / 追问的人不在这条里：人点了名必须应声，冷却拦的是「空气里的话」。
+    if prio <= PRIO_PROACTIVE and cfg.get("one_shot_enabled", True):
+        if int(sig.msgs_since_bot) <= 0:
+            return SpeakDecision(False, "上一条之后群里还没人说话", mode=mode,
+                                 priority=prio, notes=notes)
+        one_gap = _cfg_num(cfg, "interject_cooldown_sec", 90.0, notes)
+        if one_gap > 0 and sig.last_bot_reply_ts and sig.now - sig.last_bot_reply_ts < one_gap:
+            return SpeakDecision(
+                False, "一回合冷却剩 %.0fs" % (one_gap - (sig.now - sig.last_bot_reply_ts)),
+                mode=mode, priority=prio, notes=notes)
+        cap_hour = int(_cfg_num(cfg, "interject_hourly_cap", 6, notes))
+        if cap_hour > 0 and int(sig.prose_1h) >= cap_hour:
+            return SpeakDecision(False, "主动发言已到每小时 %d 条" % cap_hour, mode=mode,
+                                 priority=prio, notes=notes)
 
     # ---------- 5. 冷却：所有人都要过，被叫只是冷却更短 ----------
     # 旧代码里 forced（被骂）完全绕过冷却，于是同一人 90 秒被回两次后还被追着说

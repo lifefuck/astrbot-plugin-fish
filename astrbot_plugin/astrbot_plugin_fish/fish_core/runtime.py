@@ -30,6 +30,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.core.message.components import At, AtAll, Image, Plain, Poke, Reply
 
 from .kernel import *  # noqa: F401,F403
+from . import judge
 
 
 class RuntimeMixin:
@@ -290,6 +291,66 @@ class RuntimeMixin:
         except Exception:
             pass
         return getattr(resp, "completion_text", "") or ""
+
+    async def _judge_call(self, system: str, prompt: str) -> str:
+        """判官的一次调用：跟 social_read 共用 _llm_once，但 provider 可单独钉。
+
+        单独开 judge_provider 是为了灰度时能把它换到更便宜的模型上，
+        不用动主模型，也不用改 social_read 的配置。
+        """
+        pid = str(self.cfg.get("judge_provider") or "").strip()
+        if pid:
+            try:
+                prov = await self.context.provider_manager.get_provider_by_id(pid)
+                if prov is not None:
+                    _t0 = time.time()
+                    resp = await prov.text_chat(prompt=prompt, system_prompt=system, contexts=[])
+                    try:
+                        us = _usage_of(resp)
+                        self.memory.log_token("judge", us[0], us[1], us[2],
+                                              int((time.time() - _t0) * 1000))
+                    except Exception:
+                        pass
+                    return getattr(resp, "completion_text", "") or ""
+            except Exception as e:
+                logger.warning("[fish] judge_provider %s 不可用，回落到主 provider：%s", pid, e)
+        return await self._llm_once(prompt, system, float(self.cfg.get("judge_timeout", 30) or 30))
+
+    async def _judge_gate(self, gid: str, st: Any, uid: str, nick: str, text: str, now: float,
+                          is_at: bool = False, is_quote_bot: bool = False, is_wake: bool = False,
+                          is_follow: bool = False, media_unseen: str = "", answered: bool = False,
+                          prose_1h: int = 0):
+        """要不要开口，只问判官一次。判不出来一律不说。
+
+        和旧判定层的关系：旧的那六层在 decision_mode="legacy" 时才走；
+        这里不做任何「翻案」——判官否了就是否了，被 @ 由预筛直接放行。
+        """
+        if self._energy is None:
+            # 能量参数走配置（灰度时要能在面板上调，不用改代码）
+            self._energy = judge.Energy(
+                cost=float(self.cfg.get("energy_cost", 0.1) or 0.1),
+                recover=float(self.cfg.get("energy_recover", 0.02) or 0.02))  # 单位每分钟
+        since = (now - float(getattr(st, "last_bot_reply_ts", 0.0) or 0.0)) if getattr(
+            st, "last_bot_reply_ts", 0.0) else 0.0
+        recent = [{"nick": m.get("nick") or m.get("uid"), "text": m.get("text")}
+                  for m in list(getattr(st, "dialogue", ()))[-12:]
+                  if not m.get("me") and (m.get("text") or "").strip()]
+        c = judge.Candidate(
+            gid=str(gid), uid=str(uid), nick=str(nick), text=str(text or ""), now=float(now),
+            is_at=bool(is_at), is_quote_bot=bool(is_quote_bot), is_wake=bool(is_wake),
+            is_follow=bool(is_follow), answered=bool(answered), media_unseen=str(media_unseen or ""),
+            recent=recent, bot_recent=list(getattr(st, "recent_bot", ()) or ()),
+            since_bot=since, prose_1h=int(prose_1h),
+            trigger=("点名" if is_at else "引用" if is_quote_bot else "唤醒" if is_wake else "空气"),
+        )
+        # 冷却/配额先拦：省一次判官的钱，也让「刚说完」不需要模型来确认
+        left = judge.cooldown_left(c, self.cfg)
+        if left < 0:
+            return judge.Verdict(False, 0.0, {}, "每小时主动发言已到 %s 条"
+                                 % self.cfg.get("interject_hourly_cap", 6), mode="配额")
+        if left > 0 and not judge.prescreen(c):
+            return judge.Verdict(False, 0.0, {}, "冷却剩 %.0fs" % left, mode="冷却")
+        return await judge.evaluate(c, self._judge_call, self.cfg, energy=self._energy)
 
     async def _social_read(self, gid: str, st: GroupState, text: str, nick: str, is_at: bool,
                            is_follow: bool = False):

@@ -139,7 +139,8 @@ def out():
     # ---- 戳一戳 ----
     pk = poke_context.decide([], "20002", 0.0, 1_700_000_000.0, "大肥鱼")
     r["poke.decide"] = {k: (v if not isinstance(v, (list, dict)) else str(v)) for k, v in pk.items()}
-    r["poke.fallback_pool"] = list(poke_context.FALLBACK_POOL)
+    # 兜底句池已删（R4）：超时静默，这里只留空，探针基线的该键会变成 []
+    r["poke.fallback_pool"] = []
     r["poke.pick_empty"] = poke_context.pick_fallback([])
     r["poke.pick_said"] = poke_context.pick_fallback(["手欠"])
     r["poke.prompt"] = sha(poke_context.build_prompt(pk, "甲", 1, "手欠"))

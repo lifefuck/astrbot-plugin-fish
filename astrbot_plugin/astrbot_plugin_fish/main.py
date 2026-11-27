@@ -31,6 +31,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, MessageEventResult, filter
@@ -38,6 +39,7 @@ from astrbot.api.event.filter import EventMessageType
 from astrbot.api.star import Context, Star, register
 from astrbot.core.message.components import At, AtAll, Image, Plain, Poke, Reply
 
+from .fish_core import judge
 from .fish_core.kernel import *  # noqa: F401,F403
 from .fish_core.runtime import RuntimeMixin
 from .fish_core.admin import AdminMixin
@@ -89,6 +91,8 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
         self.cfg = {**DEFAULTS, **flatten_conf(config)}
         # 同一个标签 10 分钟内只搜一次：pixiv 有频率限制，被 429 之后整段时间都发不出图
         self._pixiv_cd = pixiv.Cooldown(600)
+        # 判官的能量池：每说一句扣一点，按时间自己回。单实例、按群记账
+        self._energy = None
         DATA_DIR.mkdir(parents=True, exist_ok=True)
 
         # 刹车状态落盘：/off 的静默和机器人自身禁言期都得记住。
@@ -580,10 +584,14 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
                 # 三种结果分开说：以前搜不到和下载失败共用一句
                 # 「搜到了但弄不下来」，搜不到时这句是假话
                 if song_res == "ok":
-                    # 歌已经发出去了，回一句就够，别学客服播报
-                    line = random.choice(("喏", "放这了", "来了", "听着"))
-                    self._record_spoke(gid, uid, line, reason="点歌", nick=nick)
-                elif song_res == "notfound":
+                    # 歌/歌卡已经发出去了，这里一个字都不补。
+                    # 原来「喏/放这了/来了/听着」随机四选一：随机是为了假装不重复，
+                    # 但池子只有四句，同一群里听两遍就露馅——固定套话池就是机器人味的来源。
+                    # 真需要一句话就等歌卡自带标题，别在代码里挑句子
+                    logger.info("[fish] 群 %s 点歌成功，只发语音不补话", gid)
+                    event.stop_event()
+                    return
+                if song_res == "notfound":
                     line = random.choice(("没搜到这首，歌名再说准点",
                                           "站上没有这首，换个名字试试"))
                     self._record_spoke(gid, uid, line, reason="点歌没搜到", nick=nick)
@@ -944,6 +952,31 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
             except Exception as e:
                 logger.warning("[fish] 纠正检测异常（不影响回话）：%s: %s", type(e).__name__, e)
 
+        # ---------- P1 准入：空气里的这句凭什么开口 ----------
+        # 只有三种：被点名（走优先级链，这里补「喊名字」）、一个问全群还没人答的问题、
+        # 明显说给它那个小圈子的。判不出理由就是空串 = 不说话。
+        _admit_names = []
+        try:
+            _admit_names = list(addressee.names_of(str(gid), self_id))
+        except Exception as e:
+            logger.debug("[fish] 取机器人别名失败：%s", e)
+        if self.cfg.get("bot_nickname"):
+            _admit_names.append(str(self.cfg.get("bot_nickname")))
+        # 它自己 90 秒内说过的话：这段时期内接着聊 = 在说它的那个圈子
+        _own_lines = [str(m.get("text") or "") for m in list(st.dialogue)[-8:]
+                      if m.get("me") and now - float(m.get("ts") or 0) <= 90.0]
+        try:
+            _answered = _sch_mod.answered_recently(list(st.dialogue), now)
+        except Exception:
+            _answered = False
+        _admit = ""
+        if _ambient:
+            _admit = _sd.ambient_admit(text, names=_admit_names, own_lines=_own_lines,
+                                       answered=bool(_answered))
+        # P3：媒体没读到内容 = 这条我根本不知道是什么。视频/文件本来就读不了；
+        # 纯图（没配字）在识图之前也按「没看见」处理，别先回一句再赌识图能成
+        _media_unseen = _unseen or ("图片" if (has_image and not (text or "").strip()) else "")
+        _prose_1h = len([t for t in (getattr(st, "prose_times", ()) or ()) if now - t < 3600])
         _sig = _sd.Signals(
             group_id=str(gid), uid=str(uid), nick=nick, text=text or "", now=now,
             is_at=bool(is_at), is_wake=bool(forced),
@@ -977,6 +1010,11 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
                               else ("@别人" if _other_src == "at" else "刚才在跟别人说话")),
             muted=bool((is_at or forced) and not self.cfg.get("reply_when_at", True)),
             banned=bool(getattr(st, "banned", False)),
+            # P1/P2/P3：三个新事实。ambient_admit 空 = 默认不说话
+            ambient_admit=_admit,
+            msgs_since_bot=int(getattr(st, "msgs_since_bot", 0) or 0),
+            prose_1h=int(_prose_1h),
+            media_unseen=_media_unseen,
         )
         # 调侃许可记账：拒绝词当场降级并记 30 天，正常接话慢慢升级。
         # 纯本地规则，不调模型；主人不参与（跟主人不用讲分寸）
@@ -991,48 +1029,66 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
                                            favor_score=favor.score(gid, uid), cfg=self.cfg)
             except Exception as e:
                 logger.debug("[fish] 许可记账失败：%s", e)
-        _dec = _sd.decide(_sig, self.cfg)
-        logger.info("[fish][sd] 群 %s %s", gid, _dec.log_line())
-        # 调度器：判定链说「能说」之后，再问一句「配不配说」。
-        # 默认不说，只有 @/引用/追问/卡话题/明确求助才进入候选，还要过发言率闸。
-        # 它不改优先级链本身——被点名一律 must，不吃发言率
-        # 在场：不需要回答但值得有个反应的消息（群里在笑/在摆烂/在抛梗）。
-        # 判定和配额都在 presence 里，调度器只负责把它排到「什么都不说」之后
-        _present = None
-        if self.cfg.get("presence_enabled", True):
-            try:
-                _present = presence.try_present(gid, _sig, tuple(st.dialogue)[-6:], self.cfg)
-            except Exception as e:
-                logger.debug("[fish] 在场判定失败：%s", e)
-        _intent = _sch_mod.schedule(_sig, self.cfg, decision=_dec,
-                                     dialogue=tuple(st.dialogue)[-50:], present=_present)
-        logger.info("[fish][sch] 群 %s %s", gid, _intent.log_line())
+        # ---------------- 判定：判官 / 旧判定层 ----------------
+        # decision_mode="judge"：只剩一条链。判官否了就是否了，没有翻案、没有旁路。
+        # "legacy"：旧的六层（speak_decision + scheduler + presence），只在判官出问题时
+        # 临时切回来，平时不走。切换只改这一个键，不用回滚代码
+        _dmode = str(self.cfg.get("decision_mode", "judge") or "judge").strip().lower()
         _rescued = False
-        if _intent.speak and not _dec.speak:
-            # 调度器翻案：一群人连着问没人答（卡话题）或明确求助时，允许它主动开口，
-            # 即便判定链认为「不是在跟鱼说」。翻案理由写进日志，事后能复查
-            logger.info("[fish] 群 %s 调度器翻案（%s）：%s", gid, _intent.reason,
-                        (text or "")[:30])
-            _dec = _sd.SpeakDecision(True, _intent.reason, mode=_intent.mode,
-                                     priority=_intent.priority)
-            _rescued = True
-        elif _dec.speak and not _intent.speak:
-            # 复用下面「不接」那条路：记 skip 事件、写记忆、必要时 stop_event
-            _dec = _sd.SpeakDecision(False, _intent.reason, mode=_dec.mode,
-                                     priority=_dec.priority)
-        if not _dec.speak:
-            logger.info("[fish] 群 %s 不接（%s）：%s", gid, _dec.reason, (text or "")[:30])
-            self.log_event("skip", gid, (text or "")[:60], who=nick, why=_dec.reason)
-            await self._remember(gid, uid, text)
-            # /off 之后被 @ 也不该让原生流程接手，这里照旧收口
-            if _dec.reason.startswith("已 /off"):
-                event.stop_event()
-            return
-        # 在场：只丢一张表情或一个短词。不调模型、不占主动发言配额，
-        # 也不记成「鱼说了一轮」——它不是接话，是在场
-        if str(getattr(_intent, "tier", "")) == _sch_mod.TIER_PRESENT:
-            if await self._send_presence(event, gid, _intent, nick, uid):
+        _intent = None
+        if _dmode == "judge":
+            _jv = await self._judge_gate(
+                str(gid), st, str(uid), nick, text or "", now,
+                is_at=bool(is_at), is_quote_bot=bool(is_quote_bot), is_wake=bool(forced),
+                is_follow=bool(is_follow), media_unseen=_media_unseen,
+                answered=bool(_answered), prose_1h=int(_prose_1h))
+            logger.info("[fish][jd] 群 %s %s", gid, _jv.log_line())
+            if not _jv.speak:
+                logger.info("[fish] 群 %s 不接（%s）：%s", gid, _jv.reason, (text or "")[:30])
+                self.log_event("skip", gid, (text or "")[:60], who=nick, why=_jv.reason)
+                await self._remember(gid, uid, text)
                 return
+            # 预筛放行的（点名/引用/唤醒）算「被叫」，不占主动配额
+            _prio = 3 if _jv.mode == "预筛" else 0
+            _dec = _sd.SpeakDecision(True, _jv.reason or "判官放行", priority=_prio)
+            _intent = SimpleNamespace(intent_id="", mode=_jv.mode, priority=_prio,
+                                      tier="speak", trigger="判官", speak=True,
+                                      reason=_jv.reason)
+        else:
+            _dec = _sd.decide(_sig, self.cfg)
+            logger.info("[fish][sd] 群 %s %s", gid, _dec.log_line())
+        if _dmode != "judge":
+            # ---- 旧判定层（只在 decision_mode=legacy 时走）----
+            # 调度器：判定链说「能说」之后，再问一句「配不配说」。
+            # 在场：不需要回答但值得有个反应的消息（群里在笑/在摆烂/在抛梗）。
+            _present = None
+            if self.cfg.get("presence_enabled", True):
+                try:
+                    _present = presence.try_present(gid, _sig, tuple(st.dialogue)[-6:], self.cfg)
+                except Exception as e:
+                    logger.debug("[fish] 在场判定失败：%s", e)
+            _intent = _sch_mod.schedule(_sig, self.cfg, decision=_dec,
+                                        dialogue=tuple(st.dialogue)[-50:], present=_present)
+            logger.info("[fish][sch] 群 %s %s", gid, _intent.log_line())
+            # R6：调度器翻案（stall/help/warm 三种）已删。理由：判定层里只要还存在
+            # 「后面那层能把前面那层的否决推翻」，就永远说不清是谁决定的；
+            # 调度器现在只做一件事——否决更多，不放行更多
+            if _dec.speak and not _intent.speak:
+                _dec = _sd.SpeakDecision(False, _intent.reason, mode=_dec.mode,
+                                         priority=_dec.priority)
+            if not _dec.speak:
+                logger.info("[fish] 群 %s 不接（%s）：%s", gid, _dec.reason, (text or "")[:30])
+                self.log_event("skip", gid, (text or "")[:60], who=nick, why=_dec.reason)
+                await self._remember(gid, uid, text)
+                # /off 之后被 @ 也不该让原生流程接手，这里照旧收口
+                if _dec.reason.startswith("已 /off"):
+                    event.stop_event()
+                return
+            # 在场：只丢一张表情或一个短词。判官模式下没有这条路——在场也算一次发言，
+            # 也要判官点头（否则「嗯」和「草」就是绕过判官的免费出口）
+            if str(getattr(_intent, "tier", "")) == _sch_mod.TIER_PRESENT:
+                if await self._send_presence(event, gid, _intent, nick, uid):
+                    return
         reason = _dec.reason
 
         # 到这儿这条已经确定要回：先开追问窗口，再占住冷却位。
@@ -1076,7 +1132,8 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
         # 被 @ 的时候判官纯属白花三秒：反正必须回，「该不该接」问了也是白问，
         # 它唯一能给的「这句在说什么」对点名场景价值很低。省下的三秒直接进生成。
         _at_skip = is_at and bool(self.cfg.get("judge_skip_on_at", True))
-        _inline_judge = (bool(self.cfg.get("judge_inline", True))
+        # 判官模式下「要不要接」已经问过判官了，主模型不必再自判一次（[PASS] 那条免费出口已删）
+        _inline_judge = (_dmode != "judge" and bool(self.cfg.get("judge_inline", True))
                          and not (forced or is_follow or _rescued or _at_skip))
         if _at_skip:
             social_hint = "【这条点名叫你】直接回答，不要输出 [PASS]。"
@@ -1084,8 +1141,9 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
             social_hint = ("【这条没人叫你】先掂量值不值得接：接不住、插进去只是废话、或者别人已经答完了，"
                            "就直接输出 [PASS]，一个字都别多说。这轮不说话不算失礼，群里没人会怪你；"
                            "硬接一句不痛不痒的才像机器人。要接就一句话踩在他们刚说的那件事上。")
+        _do_social = _inline_judge or (_dmode != "judge" and not _inline_judge)
         verdict, vision_desc, voice_text = await asyncio.gather(
-            _noop() if _inline_judge else self._social_read(gid, st, text, nick, is_at or forced, is_follow),
+            self._social_read(gid, st, text, nick, is_at or forced, is_follow) if _do_social else _noop(),
             self._image_desc(gid, event) if imgs else _noop(),
             hearing.from_components(recs, self.cfg, logger=logger) if recs else _noop(),
         )
@@ -1225,8 +1283,15 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
                 await self._remember(gid, uid, text)
                 self._release_claim(st, _claim_tok)
                 if is_at:
-                    # 被 @ 却不回，必须拦下来，否则框架默认 LLM 会用另一副口气回一句
-                    event.stop_event()
+                    # P3 被直接问到这张图：只回一句「没看到」，不猜、不追问、也不用
+                    # 「嗯/然后呢」去认一个没看见的东西。这是唯一允许在「看不见」时开口的场合
+                    self.log_event("reply", gid, "没看到", who=nick, why="图没读到·直说")
+                    yield event.plain_result(random.choice((
+                        "图没刷出来，我没看到",
+                        "这图我这边没加载出来",
+                        "没看到图，你说的是啥",
+                    )))
+                    return
                 return
         # 有正文也有引用：两样都给模型，不然「你看看这个」接不上引用的是啥
         if quote_ctx and prompt_text and quote_ctx not in prompt_text:
@@ -1270,6 +1335,8 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
             "gid": gid, "uid": uid, "nick": nick, "text": text, "at": is_at,
             # 决定回的原因一并带走：控制台要显示「这句为什么接」
             "reason": reason,
+            # 优先级：出口记账靠它区分「被叫」和「主动」，每小时配额只认主动
+            "prio": int(getattr(_dec, "priority", 3) or 0),
             # 追问窗口的次数和状态键在真正发出去时才结算（见 on_decorate）
             "sk": gid, "follow": is_follow,
             # 判官给的角度：出口要比一比是不是被逐字念出去了

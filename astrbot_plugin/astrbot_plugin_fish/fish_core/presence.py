@@ -19,6 +19,13 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+# 「说给小圈子」这个准入理由跟 speak_decision 同源。单测是按文件加载 presence.py 的，
+# 没有包上下文，相对导入会炸，所以这里给一次兜底
+try:
+    from .speak_decision import ADMIT_CIRCLE
+except Exception:  # pragma: no cover - 只在单测的裸加载路径上生效
+    ADMIT_CIRCLE = "说给小圈子"
+
 # 短词池：按场合分，避免「确实」刷屏
 SHORTS = {
     "接梗": ("草", "哈哈哈哈", "确实", "好家伙", "笑死"),
@@ -84,13 +91,11 @@ def classify_text(text: str, images: int = 0) -> Tuple[bool, str]:
         return True, "接梗"
     if any(k in t for k in _BOAST_RE):
         return True, "调侃"
-    if images >= 2:
-        return True, "接梗"
-    # 单图归「接梗」，不归「冷场」：冷场词池是「嗯/在/说/然后呢」这类催人
-    # 往下说的词，对着三国杀截图回一句「然后呢」等于让对方继续说，比沉默更怪。
-    # 图梗本来该配「草/笑死/好家伙」这一档
-    if images == 1:
-        return True, "接梗"
+    # P3 看不见的不认：纯图不再算「值得反应」。
+    # 以前一张没看清的图也照样换一句「草/嗯」，一天几十条盲回就是这么来的。
+    # 图读出来了（vision 有描述）会走正常接话路径，不靠在场这一档
+    if images:
+        return False, ""
     return False, ""
 
 
@@ -112,6 +117,18 @@ def judge(sig, dialogue: Optional[List[dict]] = None, cfg: Optional[dict] = None
         return False, "", "别的机器人"
     if getattr(sig, "muted", False) or getattr(sig, "abused", False):
         return False, "", "被骂/被禁"
+    # P2 一回合一条：自己上一条之后群里还没人说话，连「嗯」也不补
+    if int(getattr(sig, "msgs_since_bot", 1) or 0) <= 0:
+        return False, "", "上一条之后还没人说话"
+    # P3 看不见的不认：媒体没读到内容时，在场也不表态（一张没看清的图配一个「草」
+    # 就是最典型的盲回）
+    if str(getattr(sig, "media_unseen", "") or ""):
+        return False, "", "没看见的不表态"
+    # P1 默认不说话：在场也是说话。「嗯/草」只有在这个话题确实属于它那个小圈子时
+    # 才配出现，否则群里看到的就是「不管谁说什么它都要应一声」
+    if (cfg or {}).get("speak_default_silent", True):
+        if str(getattr(sig, "ambient_admit", "") or "") != ADMIT_CIRCLE:
+            return False, "", "默认不说话（在场也要准入）"
     if getattr(sig, "is_forward", False) or getattr(sig, "has_forward", False):
         return False, "", "转发"
     text = str(getattr(sig, "text", "") or "")

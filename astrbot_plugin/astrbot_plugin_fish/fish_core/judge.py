@@ -1,0 +1,301 @@
+# -*- coding: utf-8 -*-
+"""判官：一条候选消息，一个小模型，五个分，一个硬阈值。
+
+为什么要换掉旧的六层判定：冷却有四套口径（22/5/90/300 秒）、密度有三套实现、
+判官有三个（规则分 / social_read / 主模型自判 [PASS]），后门还有两个。
+它们互相打架，出问题时没人说得清是哪一层否掉的。
+
+现在只有一条链：
+    规则预筛（@ / 引用 / 唤醒 → 直接放行，不花钱）
+    → 能量够不够（按时间恢复，空了闭嘴）
+    → 按人 90 秒冷却 / 每小时 6 条
+    → 判官五维打分，加权和 ≥ 0.6 才开口，不设翻案
+
+设计约束（写死在代码里，不交给配置）：
+- 判官失败一律「不说」。宁可漏一句，也不要在群里说一句没根据的话。
+- 分数由本地加权算，不采信模型自报的总分——模型给的 total 毫无意义，
+  而且它会随措辞漂移，本地算才可回归。
+- 不设任何旁路：没有 [PASS]、没有 scheduler 翻案、没有「被叫了就免判定」以外的东西。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
+# 五维权重：相关性最高（说的是不是这个话题），风险单独占 0.2（说了会不会出事）
+WEIGHTS = {
+    "relevance": 0.25,   # 跟群里正在聊的是不是同一件事
+    "addressee": 0.20,   # 这句话是不是说给 bot 的
+    "fresh": 0.20,       # 说出来有没有新信息（不重复、不废话）
+    "timing": 0.15,      # 此刻接一句是不是自然地接得上
+    "risk": 0.20,        # 说了会不会翻车（涉及隐私、吵架、敏感、看不懂）
+}
+DEFAULT_THRESHOLD = 0.60
+JUDGE_TIMEOUT = 30.0      # 单次调用超时
+JUDGE_ATTEMPTS = 3        # 校验失败重试总次数（含首次）
+
+# 能量：每说一句扣 0.1，每分钟回 0.02（= 说一句要歇 5 分钟，池子空了一小时才回满）。
+# 单位是「每分钟」——life 定的口径。按秒算 0.02 等于说一句歇 5 秒，
+# 跟 5 秒硬闸重复，闸等于没装。这是替代三套冷却/配额的唯一速率控制，必须够慢。
+ENERGY_MAX = 1.0
+ENERGY_COST = 0.10
+ENERGY_RECOVER_PER_MIN = 0.02
+
+# 硬放行：这三种情况不调判官（人点了名，必须应声；判官也不该有机会否掉）
+PRESCREEN_AT = "被@"
+PRESCREEN_QUOTE = "引用"
+PRESCREEN_WAKE = "唤醒"
+
+_SYSTEM = (
+    "你是一个 QQ 群里的旁观者，只做一件事：判断「现在这条消息，该不该由我开口」。"
+    "你不知道自己是谁也没关系，只按给定的事实打分，不要编造上下文里没有的东西。"
+)
+
+_PROMPT = """【群里的最近几句】
+{context}
+
+【刚进来的这条】
+{nick}：{text}
+{media_line}
+
+【事实】
+- 这条之后，群里已经有人接着说了吗：{answered}
+- 我上一次说话到现在：{since_bot}
+- 今天这个群我说话的密度：{density}
+- 触发方式：{trigger}
+
+【任务】
+给下面五个维度各打 0 到 1 的分（可以带两位小数），只输出 JSON，不要解释、不要代码块：
+{{
+  "relevance": 0.0,   // 这条跟群里正在聊的是不是同一件事；完全接不上给 0
+  "addressee": 0.0,   // 这句话是不是说给我的；明显在跟别人说给 0
+  "fresh": 0.0,       // 我开口能不能带来新信息；只能说「嗯/然后呢」这种给 0
+  "timing": 0.0,      // 此刻插一句自不自然；刚被我打断过、节奏已经过去给 0
+  "risk": 0.0,        // 说话翻车的风险有多大；越安全分越高（涉及隐私/吵架/看不懂给 0）
+  "reason": "不超过 20 字，说为什么"
+}}"""
+
+
+@dataclass
+class Candidate:
+    """一次「要不要开口」的全部输入。字段都是事实，判定只读它。"""
+    gid: str
+    uid: str = ""
+    nick: str = ""
+    text: str = ""
+    now: float = 0.0
+    is_at: bool = False
+    is_quote_bot: bool = False
+    is_wake: bool = False
+    is_follow: bool = False
+    answered: bool = False          # 这条之后群里已经有人接了
+    media_unseen: str = ""          # 图片/视频没读到内容
+    recent: List[Dict[str, Any]] = field(default_factory=list)   # 最近几条 {nick,text}
+    bot_recent: List[str] = field(default_factory=list)          # 自己最近说过的话
+    since_bot: float = 0.0          # 距自己上次说话多少秒
+    prose_1h: int = 0               # 一小时内自己说了几条
+    trigger: str = ""               # 触发方式（@/引用/唤醒/空气）
+
+
+@dataclass
+class Verdict:
+    speak: bool
+    score: float = 0.0
+    dims: Dict[str, float] = field(default_factory=dict)
+    reason: str = ""
+    mode: str = ""          # 预筛 / 判官 / 冷却 / 配额 / 能量 / 失败
+    failed: bool = False
+
+    def log_line(self) -> str:
+        d = " ".join("%s=%.2f" % (k, self.dims.get(k, 0.0)) for k in WEIGHTS if k in self.dims)
+        return ("speak=%s mode=%s score=%.2f %s%s" %
+                (self.speak, self.mode or "-", self.score, (d + " ") if d else "",
+                 ("reason=" + self.reason[:40]) if self.reason else ""))
+
+
+class Energy:
+    """按群记账的能量。没说的日子它自己回满，不用定时任务。
+
+    单独成类是为了能离线测：给一个假时钟就能验「说一句歇五秒」。
+    """
+
+    def __init__(self, cap: float = ENERGY_MAX, cost: float = ENERGY_COST,
+                 recover: float = ENERGY_RECOVER_PER_MIN):
+        self.cap = float(cap)
+        self.cost = float(cost)
+        # 传进来的是「每分钟」，内部按秒累加
+        self.recover = float(recover) / 60.0
+        self._v: Dict[str, float] = {}
+        self._t: Dict[str, float] = {}
+
+    def level(self, gid: str, now: float) -> float:
+        gid = str(gid)
+        v = self._v.get(gid, self.cap)
+        t = self._t.get(gid, now)
+        v = min(self.cap, v + max(0.0, now - t) * self.recover)
+        self._v[gid] = v
+        self._t[gid] = now
+        return v
+
+    def spend(self, gid: str, now: float, cost: float | None = None) -> float:
+        gid = str(gid)
+        v = max(0.0, self.level(gid, now) - float(self.cost if cost is None else cost))
+        self._v[gid] = v
+        self._t[gid] = now
+        return v
+
+
+def prescreen(c: Candidate) -> str:
+    """不花判官钱就能确定要回的：人点了名，没得商量。"""
+    if c.is_at:
+        return PRESCREEN_AT
+    if c.is_quote_bot:
+        return PRESCREEN_QUOTE
+    if c.is_wake:
+        return PRESCREEN_WAKE
+    return ""
+
+
+def _fmt_density(n: int) -> str:
+    if n <= 0:
+        return "还没说过"
+    return "已说 %d 条" % n
+
+
+def build_prompt(c: Candidate) -> str:
+    ctx_lines = []
+    for m in list(c.recent)[-12:]:
+        t = str(m.get("text") or "").strip().replace("\n", " ")
+        if not t:
+            continue
+        ctx_lines.append("%s：%s" % (m.get("nick") or m.get("uid") or "?", t[:80]))
+    context = "\n".join(ctx_lines) or "（群里还没有可参考的话）"
+    media = ("【附件】%s —— 内容没读到，别猜它是什么" % c.media_unseen) if c.media_unseen else ""
+    if c.since_bot <= 0:
+        since = "很久没说过话"
+    elif c.since_bot < 120:
+        since = "%d 秒前" % int(c.since_bot)
+    elif c.since_bot < 7200:
+        since = "%d 分钟前" % int(c.since_bot / 60)
+    else:
+        since = "%.1f 小时前" % (c.since_bot / 3600)
+    trigger = c.trigger or ("空气里的一句" if not prescreen(c) else prescreen(c))
+    if c.is_follow:
+        trigger += "（它刚回过这人，还在追问窗口里）"
+    return _PROMPT.format(
+        context=context,
+        nick=c.nick or c.uid or "?",
+        text=(c.text or "（没有文字，只有附件）")[:200],
+        media_line=media,
+        answered="是" if c.answered else "没有",
+        since_bot=since,
+        density=_fmt_density(c.prose_1h),
+        trigger=trigger,
+    )
+
+
+_JSON_RE = re.compile(r"\{.*\}", re.S)
+
+
+def parse_scores(raw: str) -> Optional[Dict[str, Any]]:
+    """只认完整的五维数字。少一维、越界、非数字，一律当没答（交给重试）。"""
+    if not raw:
+        return None
+    m = _JSON_RE.search(raw)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    out: Dict[str, Any] = {}
+    for k in WEIGHTS:
+        v = obj.get(k, None)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        v = float(v)
+        if v < 0.0 or v > 1.0:
+            return None
+        out[k] = v
+    out["reason"] = str(obj.get("reason") or "")[:40]
+    return out
+
+
+def score_of(dims: Dict[str, float]) -> float:
+    return round(sum(WEIGHTS[k] * float(dims.get(k, 0.0)) for k in WEIGHTS), 4)
+
+
+async def evaluate(c: Candidate, ask: Callable[[str], Any], cfg: Dict[str, Any],
+                   energy: Optional[Energy] = None,
+                   threshold: Optional[float] = None) -> Verdict:
+    """判定入口。ask(system, prompt) -> str 由调用方注入（便于离线测）。"""
+    cfg = cfg or {}
+    thr = float(threshold if threshold is not None else
+                cfg.get("judge_threshold", DEFAULT_THRESHOLD) or DEFAULT_THRESHOLD)
+
+    # 1. 硬放行：人点了名，不调判官
+    pre = prescreen(c)
+    if pre:
+        return Verdict(True, 1.0, {}, "预筛放行·%s" % pre, mode="预筛")
+
+    # 2. 看不见就不认：内容没读到这条直接不参与判定
+    if c.media_unseen and not (c.text or "").strip():
+        return Verdict(False, 0.0, {}, "看不见·%s没读到内容" % c.media_unseen, mode="看不见")
+
+    # 3. 能量：空了闭嘴（按时间恢复，不设固定冷却表）
+    if energy is not None:
+        lv = energy.level(c.gid, c.now)
+        if lv < energy.cost - 1e-9:
+            return Verdict(False, 0.0, {"energy": round(lv, 3)},
+                           "能量不足（%.2f）" % lv, mode="能量")
+
+    # 4. 判官
+    prompt = build_prompt(c)
+    dims = None
+    last_err = ""
+    for _ in range(max(1, int(cfg.get("judge_attempts", JUDGE_ATTEMPTS)))):
+        try:
+            raw = await asyncio.wait_for(
+                ask(_SYSTEM, prompt), float(cfg.get("judge_timeout", JUDGE_TIMEOUT)))
+        except Exception as e:
+            last_err = "%s: %s" % (type(e).__name__, e)
+            continue
+        dims = parse_scores(raw if isinstance(raw, str) else str(raw or ""))
+        if dims:
+            break
+        last_err = "输出不是合法 JSON 或分数越界"
+    if not dims:
+        # 判不出来 = 不说。这是刻意的：失败时说出去的每一句，事后都没法解释
+        return Verdict(False, 0.0, {}, "判官失败·%s" % last_err[:40], mode="失败", failed=True)
+
+    sc = score_of(dims)
+    ok = sc >= thr
+    if ok and energy is not None:
+        energy.spend(c.gid, c.now)
+    return Verdict(ok, sc, {k: dims[k] for k in WEIGHTS},
+                   dims.get("reason", ""), mode="判官")
+
+
+def cooldown_left(c: Candidate, cfg: Dict[str, Any]) -> float:
+    """按人冷却 90 秒 + 每小时 6 条 + 5 秒硬闸：只留这三样。
+
+    「按人」而不是按群：刚跟 A 说完，B 来问照样该答。
+    """
+    cfg = cfg or {}
+    floor = float(cfg.get("cooldown_sec", 5) or 0)
+    left = max(0.0, floor - float(c.since_bot or 0))
+    if left > 0:
+        return left
+    if c.is_follow:
+        return 0.0
+    cap = int(cfg.get("interject_hourly_cap", 6) or 0)
+    if cap and c.prose_1h >= cap:
+        return -1.0        # 负数 = 配额用尽（不是时间问题）
+    gap = float(cfg.get("interject_cooldown_sec", 90) or 0)
+    return max(0.0, gap - float(c.since_bot or 0))
