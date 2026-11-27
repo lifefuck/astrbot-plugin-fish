@@ -330,8 +330,11 @@ class RuntimeMixin:
             self._energy = judge.Energy(
                 cost=float(self.cfg.get("energy_cost", 0.1) or 0.1),
                 recover=float(self.cfg.get("energy_recover", 0.02) or 0.02))  # 单位每分钟
-        since = (now - float(getattr(st, "last_bot_reply_ts", 0.0) or 0.0)) if getattr(
-            st, "last_bot_reply_ts", 0.0) else 0.0
+        # 「从没说过话」不等于「刚说完话」。原来写成 ... if ts else 0.0，于是新起进程、
+        # 或者这个群今天没说过话时 since=0，5 秒硬闸永远算出「冷却剩 5s」，整个群直接哑掉。
+        # 线上实测：21:01 重启后两条测试消息全被这一步拦下，判官一次都没调到。
+        _last_bot = float(getattr(st, "last_bot_reply_ts", 0.0) or 0.0)
+        since = (now - _last_bot) if _last_bot > 0 else 1e9
         recent = [{"nick": m.get("nick") or m.get("uid"), "text": m.get("text")}
                   for m in list(getattr(st, "dialogue", ()))[-12:]
                   if not m.get("me") and (m.get("text") or "").strip()]
