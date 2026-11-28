@@ -50,10 +50,14 @@ async def main():
     v = await J.evaluate(cand(is_at=True), ask, CFG)
     ok("1 被@预筛放行且不调模型", v.speak and not called, v.log_line())
 
-    # 2 正常打分：0.25*0.9+0.2*0.3+0.2*0.8+0.15*0.8+0.2*0.9 = 0.745
+    # 2 正常打分：期望值按当前 WEIGHTS 现算，别把权重写死在用例里
+    # （第三轮把权重从 0.25/0.20/0.20/0.15/0.20 改成 0.30/0.10/0.25/0.15/0.20，
+    #   写死的 0.745 从那时起就一直报假 FAIL，反而盖住了真回归）
     called.clear()
     v = await J.evaluate(cand(), ask, CFG)
-    ok("2 加权和算对", abs(v.score - 0.745) < 1e-6, v.score)
+    _d = {"relevance": 0.9, "addressee": 0.3, "fresh": 0.8, "timing": 0.8, "risk": 0.9}
+    _want = sum(J.WEIGHTS[k] * _d[k] for k in J.WEIGHTS)
+    ok("2 加权和算对", abs(v.score - _want) < 1e-6, (v.score, _want))
     ok("2b 过阈值开口", v.speak, v.log_line())
 
     # 3 低分不说：全 0.2
@@ -126,7 +130,23 @@ async def main():
        J.cooldown_left(cand(since_bot=2.0), CFG))
     ok("10b 九十秒闸", abs(J.cooldown_left(cand(since_bot=30.0), CFG) - 60.0) < 1e-9,
        J.cooldown_left(cand(since_bot=30.0), CFG))
-    ok("10c 追问问不停", J.cooldown_left(cand(since_bot=30.0, is_follow=True), CFG) == 0.0)
+    # 10c-g：追问窗口不再豁免冷却和配额（第五轮）。窗口本身还在，只是不顶用了。
+    ok("10c 追问窗口内照样过 90 秒闸",
+       abs(J.cooldown_left(cand(since_bot=30.0, is_follow=True), CFG) - 60.0) < 1e-9,
+       J.cooldown_left(cand(since_bot=30.0, is_follow=True), CFG))
+    ok("10f 追问窗口内超帽不放行",
+       J.cooldown_left(cand(since_bot=300.0, prose_1h=6, is_follow=True), CFG) < 0,
+       J.cooldown_left(cand(since_bot=300.0, prose_1h=6, is_follow=True), CFG))
+    ok("10g 正常追问不受影响（帽没满 + 冷却已过）",
+       J.cooldown_left(cand(since_bot=300.0, prose_1h=2, is_follow=True), CFG) == 0.0,
+       J.cooldown_left(cand(since_bot=300.0, prose_1h=2, is_follow=True), CFG))
+    ok("10h 追问窗口内五秒硬闸照旧",
+       abs(J.cooldown_left(cand(since_bot=1.0, is_follow=True), CFG) - 4.0) < 1e-9)
+    ok("10i 关帽回放（cap=0）里追问也放行",
+       J.cooldown_left(cand(since_bot=300.0, prose_1h=99, is_follow=True),
+                       {**CFG, "interject_hourly_cap": 0}) == 0.0)
+    ok("10j 非追问超帽行为没被顺带改掉",
+       J.cooldown_left(cand(since_bot=300.0, prose_1h=6), CFG) < 0)
     ok("10d 每小时 6 条", J.cooldown_left(cand(since_bot=999.0, prose_1h=6), CFG) < 0)
     ok("10e 被@也要过五秒闸", J.cooldown_left(cand(since_bot=1.0, is_at=True), CFG) > 0)
 

@@ -311,8 +311,10 @@ def cooldown_left(c: Candidate, cfg: Dict[str, Any]) -> float:
     left = max(0.0, floor - float(c.since_bot or 0))
     if left > 0:
         return left
-    if c.is_follow:
-        return 0.0
+    # 追问窗口不再豁免冷却和配额（第五轮）：同一人「接着问」是值得多接一句，
+    # 但它照样要占主动发言的额度。以前这里直接 return 0，等于一个人 @ 一下就能
+    # 无限连发，把 90 秒和每小时 6 条全绕过去——吵架段能连发就是靠这个口子。
+    # 窗口本身（follow_until / follow_left）不动，只是不再拿它当免死金牌。
     cap = int(cfg.get("interject_hourly_cap", 6) or 0)
     if cap and c.prose_1h >= cap:
         return -1.0        # 负数 = 配额用尽（不是时间问题）
