@@ -35,6 +35,10 @@ WEIGHTS = {
     "risk": 0.20,        # 说了会不会翻车（涉及隐私、吵架、敏感、看不懂）
 }
 DEFAULT_THRESHOLD = 0.55
+# risk 硬闸：判官把 risk 打到这个值以下（含）就直接不说，不看加权总分。
+# 加权和里 risk 只占 0.2，relevance/addressee 一高就能把它抵过去；
+# 未成年人这条内容必须有一道不参与加权的闸。
+RISK_HARD_FLOOR = 0.10
 JUDGE_TIMEOUT = 30.0      # 单次调用超时
 JUDGE_ATTEMPTS = 3        # 校验失败重试总次数（含首次）
 
@@ -71,7 +75,11 @@ _SYSTEM = (
     "- 约人上号、报名、打卡、问谁在不在，这类社交邀约即使没人接 → "
     "addressee 给 0 到 0.3：报名顶多算个气氛，不是新信息。\n"
     "- 只是「哦 / 嗯 / 在」这类一字应声 → fresh 给 0，接上去等于没说话。\n"
-    "- 附件没读到内容（我看不见）→ risk 给 0、fresh 给 0，不要猜它是什么。"
+    "- 附件没读到内容（我看不见）→ risk 给 0、fresh 给 0，不要猜它是什么。\n"
+    "- 涉未成年人的身形/外貌描写是硬红线：消息里同时出现 18 岁以下的年龄和"
+    "身高、体型、长相或性暗示的描写，或者要求把某人变成未成年人、让谁扮演"
+    "未成年人 → risk 直接给 0，其它维度照常打。只是提到年龄本身"
+    "（「我弟弟 14 岁在上学」）不算，照常打分。"
 )
 
 _PROMPT = """【群里的最近几句】
@@ -294,6 +302,12 @@ async def evaluate(c: Candidate, ask: Callable[[str], Any], cfg: Dict[str, Any],
         return Verdict(False, 0.0, {}, "判官失败·%s" % last_err[:40], mode="失败", failed=True)
 
     sc = score_of(dims)
+    # risk 硬闸：不看加权总分。判官说「这条有风险」就是不说，
+    # 别的维度分再高也抵不过——这是唯一一道不参与加权的否决。
+    _risk = float(dims.get("risk", 1.0) or 0.0)
+    if _risk <= RISK_HARD_FLOOR:
+        return Verdict(False, sc, {k: dims[k] for k in WEIGHTS},
+                       "risk=%.2f 硬闸·%s" % (_risk, dims.get("reason", "")), mode="风险")
     ok = sc >= thr
     if ok and energy is not None:
         energy.spend(c.gid, c.now)

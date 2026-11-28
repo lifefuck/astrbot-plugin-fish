@@ -40,6 +40,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.core.message.components import At, AtAll, Image, Plain, Poke, Reply
 
 from .fish_core import judge
+from .fish_core.refuse import refuse_reason
 from .fish_core.kernel import *  # noqa: F401,F403
 from .fish_core.runtime import RuntimeMixin
 from .fish_core.admin import AdminMixin
@@ -1105,6 +1106,17 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
                 if await self._send_presence(event, gid, _intent, nick, uid):
                     return
         reason = _dec.reason
+
+        # 生成层硬拒（B）：@ / 引用 / 唤醒命中预筛就放行了，这条根本没过判官。
+        # 「给我骂X」「骂狠点」「给我把他配了」这类委托只能闭嘴——生成什么都是在
+        # 替人骂人，或者拿群友做配对对象。拒在这里而不是生成后：不花模型钱，
+        # 也不占冷却位（不写 claim、不开追问窗口、不扣能量）。
+        _refuse = refuse_reason(text or "")
+        if _refuse:
+            logger.info("[fish] 群 %s 硬拒（%s）：%s", gid, _refuse, (text or "")[:30])
+            self.log_event("refuse", gid, (text or "")[:60], who=nick, why=_refuse)
+            await self._remember(gid, uid, text)
+            return
 
         # 到这儿这条已经确定要回：先开追问窗口，再占住冷却位。
         # 窗口在这里开（而不是在收到 @ 时开）——没回出去的 @ 不该换来后续免@ 特权。
