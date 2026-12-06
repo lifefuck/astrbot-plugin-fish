@@ -172,10 +172,15 @@ def timeline_is_thin(timeline: list, latest: str, min_related: int = 1) -> str:
 
     空上下文时让模型硬答，它只能靠编：常见的是把「你们刚才说的那个」当成真事接着圆，
     或者凭空接一个不存在的上文。这里只判「有没有可用的上文」，说不说仍归 decide()。
+
+    补：被 @ 了问「cpdd」「现在时间」这种短词，光靠时间线判会当成 empty 走兜底
+    （实测「cpdd」被吞，只回「啊？说全一点」）。有明确语义的短词问句自己就够答，
+    不需要上文；只有无锚点指代（「那个呢」）和纯标点表情才必须靠上文。
     """
     lines = [str(x) for x in (timeline or []) if str(x).strip()]
     if not lines:
-        return "empty"
+        # 没上文但这句有明确语义：放行让模型答，短词问句本来就不需要上文
+        return "" if has_clear_semantics(latest) else "empty"
     if len(lines) == 1:
         base = _cjk_bigrams(latest)
         # 只有一条上文时，看它和当前这句有没有共同二元组；一个都没有就是「接不上」
@@ -183,6 +188,33 @@ def timeline_is_thin(timeline: list, latest: str, min_related: int = 1) -> str:
             return "thin" if min_related >= 1 else ""
         return ""
     return ""
+
+
+# 无锚点指代：光看这句话不知道在说什么，必须靠上文才能答
+_ANCHORLESS = re.compile(
+    r"^(?:那个|这个|那|这|刚才那个|上面那个|前面那个|那条|这条)"
+    r"(?:呢|啊|呀|哦|的)?$"
+)
+# 纯标点/纯表情/纯语气词：没有可答的内容
+_NO_SEMANTICS = re.compile(r"^[\s\W_]*$", re.UNICODE)
+
+
+def has_clear_semantics(text: str) -> bool:
+    """这句话自己能不能答：不是无锚点指代、不是纯标点表情、且有实义内容。
+
+    「cpdd」「现在时间」「本机配置」这类短词问句自己就够答；
+    「那个呢」「。。。」这类没上文就答不了，该继续追问或不开口。
+    """
+    s = str(text or "").strip()
+    if not s or _NO_SEMANTICS.match(s):
+        return False
+    if _ANCHORLESS.match(s):
+        return False
+    # 去掉 @ 段后还剩不剩实义内容（纯 @ 不算有语义）
+    body = re.sub(r"\[At:\d+\]", "", s).strip()
+    if not body or _NO_SEMANTICS.match(body):
+        return False
+    return True
 
 
 def build_user_prompt(

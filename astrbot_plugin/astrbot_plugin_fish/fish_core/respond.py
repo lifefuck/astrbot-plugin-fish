@@ -33,6 +33,15 @@ from .kernel import *  # noqa: F401,F403
 from . import huoren
 from . import repeat_guard
 
+# 被 @ / forced 时闸门拦住后的安全兜底：改写不通顺就发这个，不能静默消失。
+# 这些话不涉图、不复读、也不接任何具体话题，发出去不会二次命中闸门。
+SAFE_FALLBACKS = (
+    "这个我还真说不上来",
+    "你这句把我问住了",
+    "等我想想再说",
+    "这个我不太确定",
+)
+
 # 出口最后一道标签闸。前面每一步剥标签都有「整句剥空就回退原文」的分支，
 # 实测 [REPORT:广告|拉人] [QUOTE:123] [画图:…] 都这么原样进过群。
 # 这里不看上下文，见到就删——宁可少一句话，也不许内部指针进群。
@@ -612,20 +621,51 @@ class RespondMixin:
 
         # 2.72 报障闸：「图呢，我这边空的」「一堆截图我这也看不清」。不区分主动还是被叫，
         # 一律不发——这是把「我是机器人、我看不见」自己抖出来，比装看得见还伤
+        # 但只在真聊图时才启用：纯文字场景下「我这看不到本机配置」不是报障
+        # 被 @ / forced 时不能静默：先本地改写并复检，仍命中就发安全兜底
+        _img_ctx = bool(meta.get("has_image") or meta.get("quote_image") or meta.get("vision"))
         blind = ""
         try:
-            blind = safety_guard.reports_blind(text)
+            blind = safety_guard.reports_blind(text, image_context=_img_ctx)
         except Exception as e:
             logger.debug("[fish] 报障闸异常：%s", e)
         if blind:
-            logger.info("[fish] 群 %s 在报自己没收到图（%r），这句不发：%r", gid, blind, text[:40])
-            self.log_event("empty", gid, text[:40], who=meta.get("nick", ""), why=f"报障：{blind}")
-            event.set_result(MessageEventResult(chain=[]))
-            # 必须 stop：空链只是「不发」，框架的 process_stage 看到「没发过 + 被@/私聊」
-            # 还会拿默认人格和默认 provider 再答一遍，群里就多出一条不是它说的回复
-            event.stop_event()
-            self._release_claim(st, _tok)
-            return
+            _fixed = ""
+            if _solicited:
+                try:
+                    from . import rewrite as _rw
+                    _fixed = _rw.drop_hit(text, blind)
+                    if _fixed and safety_guard.reports_blind(_fixed, image_context=_img_ctx):
+                        _fixed = ""  # 改写完还命中同一道闸，放弃
+                except Exception as e:
+                    logger.debug("[fish] 报障闸改写异常：%s", e)
+                    _fixed = ""
+            if _fixed:
+                logger.info("[fish] 群 %s 报障闸首次拦截（%r），改写重试通过：%r -> %r",
+                            gid, blind, text[:30], _fixed[:30])
+                self.log_event("empty", gid, text[:40], who=meta.get("nick", ""),
+                               why=f"报障改写：{blind}")
+                text = _fixed
+            elif _solicited:
+                _safe = random.choice(SAFE_FALLBACKS)
+                logger.info("[fish] 群 %s 报障闸首次拦截（%r），改写失败，发兜底：%r",
+                            gid, blind, _safe)
+                self.log_event("empty", gid, text[:40], who=meta.get("nick", ""),
+                               why=f"报障兜底：{blind}")
+                # 本函数不是生成器（on_decorate 用 await 调它），兜底只能走 result
+                event.set_result(MessageEventResult(chain=[Plain(_safe)]))
+                event.stop_event()
+                self._release_claim(st, _tok)
+                return
+            else:
+                logger.info("[fish] 群 %s 在报自己没收到图（%r），这句不发：%r", gid, blind, text[:40])
+                self.log_event("empty", gid, text[:40], who=meta.get("nick", ""), why=f"报障：{blind}")
+                event.set_result(MessageEventResult(chain=[]))
+                # 必须 stop：空链只是「不发」，框架的 process_stage 看到「没发过 + 被@/私聊」
+                # 还会拿默认人格和默认 provider 再答一遍，群里就多出一条不是它说的回复
+                event.stop_event()
+                self._release_claim(st, _tok)
+                return
 
         # 2.71 隐私闸：内网地址、路径、密钥、配置文件名，一个字都不能进群。
         # 提示词里那句「这个不方便讲」被追问几轮就守不住了，地址漏出去又收不回
@@ -732,24 +772,54 @@ class RespondMixin:
 
         # 2.95 复读闸（P4）：不重复别人、也不重复自己。
         # 措辞层只能在这儿拦——模型换个语气再说一遍「然后呢」，判官看不出来，
-        # 群里一眼就是复读机。命中就整条不发，宁可这轮沉默
+        # 群里一眼就是复读机。命中就整条不发，宁可这轮沉默。
+        # 被 @ / forced 时不能静默：先把对方原句从回复里摘掉并复检，仍命中就发安全兜底
         try:
             _recent_own = list(getattr(st, "recent_bot", ()) or ())[-40:]
             try:
                 _recent_own += self.memory.recent_said_texts(gid, hours=24.0, limit=60)
             except Exception as e:
                 logger.debug("[fish] 取近一天自己说过的话失败（只用内存里那几条）：%s", e)
+            _trig = str(meta.get("text") or "")
             _dup, _dup_why = repeat_guard.check(
-                text, trigger=str(meta.get("text") or ""), recent=_recent_own, cfg=self.cfg)
+                text, trigger=_trig, recent=_recent_own, cfg=self.cfg)
             if _dup:
-                logger.info("[fish] 群 %s 复读闸拦住（%s），这句不发：%r",
-                            gid, _dup_why, text[:40])
-                self.log_event("empty", gid, text[:40], who=meta.get("nick", ""),
-                               why="复读·%s" % _dup_why)
-                event.set_result(MessageEventResult(chain=[]))
-                event.stop_event()
-                self._release_claim(st, _tok)
-                return
+                _fixed = ""
+                if _solicited:
+                    try:
+                        from . import rewrite as _rw
+                        _fixed = _rw.de_echo(text, _trig)
+                        if _fixed and repeat_guard.check(
+                                _fixed, trigger=_trig, recent=_recent_own, cfg=self.cfg)[0]:
+                            _fixed = ""  # 改写完还撞同一道闸，放弃
+                    except Exception as e:
+                        logger.debug("[fish] 复读闸改写异常：%s", e)
+                        _fixed = ""
+                if _fixed:
+                    logger.info("[fish] 群 %s 复读闸首次拦截（%s），改写重试通过：%r -> %r",
+                                gid, _dup_why, text[:30], _fixed[:30])
+                    self.log_event("empty", gid, text[:40], who=meta.get("nick", ""),
+                                   why="复读改写·%s" % _dup_why)
+                    text = _fixed
+                elif _solicited:
+                    _safe = random.choice(SAFE_FALLBACKS)
+                    logger.info("[fish] 群 %s 复读闸首次拦截（%s），改写失败，发兜底：%r",
+                                gid, _dup_why, _safe)
+                    self.log_event("empty", gid, text[:40], who=meta.get("nick", ""),
+                                   why="复读兜底·%s" % _dup_why)
+                    event.set_result(MessageEventResult(chain=[Plain(_safe)]))
+                    event.stop_event()
+                    self._release_claim(st, _tok)
+                    return
+                else:
+                    logger.info("[fish] 群 %s 复读闸拦住（%s），这句不发：%r",
+                                gid, _dup_why, text[:40])
+                    self.log_event("empty", gid, text[:40], who=meta.get("nick", ""),
+                                   why="复读·%s" % _dup_why)
+                    event.set_result(MessageEventResult(chain=[]))
+                    event.stop_event()
+                    self._release_claim(st, _tok)
+                    return
         except Exception as e:
             logger.debug("[fish] 复读闸异常（不影响发送）：%s", e)
 

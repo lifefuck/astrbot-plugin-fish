@@ -865,15 +865,36 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
         # 被点名、被骂到头上、在追问窗口里，都不受这条限制：
         # 以前没豁免 forced，于是「有人刚骂了它，但同一人 90 秒内已被回 2 次」
         # 会被静默丢掉——anger 加了、force 置了，群里一个字没有，像装死
+        #
+        # 豁免再补一条：明确在抱怨它。实测 15:13 群友连发「真受不了了」
+        # 「换个模型又能改出问题」「奶奶个勾八腿的」全被这道闸吞掉——
+        # 越生气越沉默，比多回一句更伤。抱怨不带问号也不 @ 它，靠原有条件判不出来。
+        # 兜底回复（纯 @ 的「？」、薄上下文的「啊？说全一点」）不计入这里的次数：
+        # 它们在记账点之前就 return 了，本来就没进 _replied_uids。
         if not is_at and not forced and gid and text:
+            from .fish_core import complaint as _cmpl
+            _complain = _cmpl.is_complaint(text)
             _hist = [x for x in getattr(self, "_replied_uids", {}).get(gid, []) if now - x[0] < 90]
             hit = sum(1 for x in _hist if x[1] == uid)
-            if hit >= 2 and not re.search(r"[?？]", text):
+            # 同一轮追问：刚抱怨完的人连着追一句（「奶奶个勾八腿的」这种纯脏话无指向），
+            # 单独判不算抱怨，但紧跟在已豁免的抱怨后面就是同一口气，不能再次沉默
+            _rage = getattr(self, "_complaint_uids", {}).get(gid, {}).get(uid, 0.0)
+            _same_round = bool(_rage) and (now - float(_rage)) <= 45
+            _exempt = _complain or _same_round
+            if hit >= 2 and not re.search(r"[?？]", text) and not _exempt:
                 logger.info("[fish] 群 %s %s 90 秒内已被回 %d 次，这条先不接：%s",
                             gid, nick, hit, text[:30])
                 self.log_event("skip", gid, text[:60], who=nick, why="同一人连发")
                 await self._remember(gid, uid, text)
                 return
+            if hit >= 2 and _exempt:
+                logger.info("[fish] 群 %s %s %s（90 秒内已回 %d 次），豁免频次闸：%s",
+                            gid, nick, "在抱怨" if _complain else "同一轮追问", hit, text[:30])
+            # 抱怨本身要记时间戳：后续紧跟的追问靠它接上同一轮
+            if _complain:
+                _cu = getattr(self, "_complaint_uids", {}).setdefault(gid, {})
+                _cu[uid] = now
+                self._complaint_uids = {**getattr(self, "_complaint_uids", {}), gid: _cu}
 
         # ---------------- 开口判定（唯一入口） ----------------
         # 这里以前是一串 if：被 @ 一条、手打前缀一条、追问窗口一条、主动插话一条，
@@ -1370,6 +1391,12 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
             "how": how_used,
             # 图里的内容不在 msgs 里，离题闸要靠它跟上下文对上（见 _decorate_impl 2.5 段）
             "vision": vision_desc,
+            # 报障闸要靠它判断「这一轮是不是真在聊图」：纯文字场景下说「我这看不到本机配置」
+            # 不是报障，早前无门控版本把它误杀过（见 safety_guard.reports_blind）
+            "has_image": bool(has_image),
+            # 引用里的图：_quote_context 返回的是文本，图片会以占位形式出现，
+            # 这里按文本判断即可，不必再单独解析引用链
+            "quote_image": bool(quote_ctx and ("[图片]" in quote_ctx or "图" in quote_ctx[:20])),
             "claim_tok": _claim_tok,
         })
         # 生成器侧：记下这轮的意图与消息版本号，出口（on_decorate）醒来要拿它

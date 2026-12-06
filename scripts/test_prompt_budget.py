@@ -59,7 +59,13 @@ check("hint 留 2 条", ["【被骂】" in up3, "【跨群】" in up3].count(Tru
 check("低优先 hint 被丢", "【社交】" not in up3 and "【百科】" not in up3)
 
 # 5 空上下文判定
-check("时间线空 → empty", composer.timeline_is_thin([], "今天好热") == "empty")
+# 有明确语义的短词问句不需要上文：早前一律判 empty，导致「cpdd」被吞成兜底文案。
+# 无锚点指代和纯标点表情仍然判 empty，继续追问或不开口。
+check("时间线空+有语义 → 放行", composer.timeline_is_thin([], "今天好热") == "")
+check("时间线空+短词问句 → 放行", composer.timeline_is_thin([], "cpdd") == "")
+check("时间线空+无锚点指代 → empty", composer.timeline_is_thin([], "那个呢") == "empty")
+check("时间线空+纯标点 → empty", composer.timeline_is_thin([], "。。。") == "empty")
+check("时间线空+纯@ → empty", composer.timeline_is_thin([], "[At:3778339604]") == "empty")
 check("单条无关 → thin", composer.timeline_is_thin(["甲：明天考试"], "这个显卡多少钱") == "thin")
 check("单条相关 → 正常", composer.timeline_is_thin(["甲：显卡涨价了"], "显卡多少钱") == "")
 check("多条 → 正常", composer.timeline_is_thin(["甲：a", "乙：b"], "随便说") == "")

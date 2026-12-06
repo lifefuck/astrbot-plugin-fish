@@ -73,8 +73,11 @@ def check(reply: str, *, trigger: str = "", recent=(), cfg: dict | None = None) 
     if only_filler(reply):
         return True, "只有语气词（%s）" % str(reply)[:8]
     t = norm(trigger)
-    # 0b. 把对方整句话还回去（回复包含触发原文，且原文够长到不像巧合）
-    if t and len(t) >= 4 and t in r:
+    # 0b. 把对方整句话还回去（回复包含触发原文）。
+    # 早前门槛是「原文 ≥4 字且出现在回复里」，把「cpdd」这种 4 字黑话接梗也判成回声
+    # （实测拦掉「催什么，cpdd先报身高体重」）。接梗时提一句对方原词是正常群聊，
+    # 真复读是把长句原样搬回来：要求原文至少 8 字，且原文占回复的主要部分。
+    if t and len(t) >= 8 and t in r and len(t) >= len(r) * 0.5:
         return True, "回声（回复包含对方原句）"
     # —— 1. 复读对方 ——
     # 整句相同：不管多长都是复读（「来了」回「来了」就是这么来的）

@@ -399,16 +399,44 @@ _BLIND_REPORT = (
     re.compile(r"(?:^|[，。！？])我?[^，。！？]{0,4}看不到(?:啊|呀|呢)?"),
 )
 
+# 前四条正则都要求句子里真的出现「图/截图/照片/画面」，本身够准，任何场景都拦；
+# 后两条是 R3 过渡补丁（无主语说法），只有本轮确实在聊图时才算报障——
+# 否则纯文字回答里一个「看不到」就被判成「我没收到图」，正常回答被吞
+_BLIND_REPORT_ALWAYS = _BLIND_REPORT[:4]
 
-def reports_blind(text: str) -> str:
-    """返回「我在报自己没收到图」的命中片段，没命中返回空串。"""
+# 回复自己提到图/截图/照片/画面：有这个词就按图片上下文处理
+_MENTIONS_IMAGE = re.compile(r"(?:图|图片|截图|照片|画面)")
+
+
+def _mentions_image(text: str) -> bool:
+    """这句话是不是在提图。提到图就按图片上下文算报障，不看消息带没带图。"""
+    return bool(_MENTIONS_IMAGE.search(str(text or "")))
+
+
+def reports_blind(text: str, *, image_context: bool = False) -> str:
+    """返回「我在报自己没收到图」的命中片段，没命中返回空串。
+
+    image_context：这一轮是不是真的在聊图（当前消息带图片/引用图片/已有 vision_desc，
+    或本轮回复自己提到图）。纯文字场景下说「我这看不到本机配置」不是报障，
+    早前无门控版本把它拦掉过——正则只认「看不到」三个字，误杀正常回答。
+    """
     s = str(text or "")
     if not s:
         return ""
+    # 提到图的说法本身也算图上下文：「我看不到图」这种必须拦，不看这条消息带没带图
+    if _mentions_image(s):
+        image_context = True
     for pat in _BLIND_REPORT:
         m = pat.search(s)
-        if m:
-            return m.group(0)
+        if not m:
+            continue
+        hit = m.group(0)
+        # 前五条正则都要求句子里真有「图/截图/照片/画面」，本身够准，不受门控影响；
+        # 后两条是 R3 过渡补丁（无主语说法），只有在图片上下文里才算报障
+        if pat in _BLIND_REPORT_ALWAYS:
+            return hit
+        if image_context:
+            return hit
     return ""
 
 
