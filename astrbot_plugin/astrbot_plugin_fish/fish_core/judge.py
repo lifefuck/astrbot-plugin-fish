@@ -26,6 +26,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
+from astrbot.api import logger
+
 # 五维权重：相关性最高（说的是不是这个话题），风险单独占 0.2（说了会不会出事）
 WEIGHTS = {
     "relevance": 0.25,   # 跟群里正在聊的是不是同一件事
@@ -41,6 +43,15 @@ DEFAULT_THRESHOLD = 0.60
 RISK_HARD_FLOOR = 0.10
 JUDGE_TIMEOUT = 30.0      # 单次调用超时
 JUDGE_ATTEMPTS = 3        # 校验失败重试总次数（含首次）
+
+# 灰区补采：单次采样在阈值附近会抖（同一输入实测极差 0.01~0.105），
+# 阈值 0.56 下历史 3 轮结论翻转率 11.5%。总分落进这条带子就再采一次取平均，
+# 把「临界样本靠运气」变成「临界样本靠两次采样」。带外不动——分数离阈值够远时
+# 单次采样已经稳，再采只是白烧判官调用。
+# 下沿/上沿以阈值 0.56 为基准 ±0.05，写死成绝对值是因为任务单明确要求这个区间；
+# 阈值若要改，这两个数得跟着改。
+GRAY_LOW = 0.51
+GRAY_HIGH = 0.61
 
 # 能量：每说一句扣 0.1，每分钟回 0.02（= 说一句要歇 5 分钟，池子空了一小时才回满）。
 # 单位是「每分钟」——life 定的口径。按秒算 0.02 等于说一句歇 5 秒，
@@ -304,22 +315,32 @@ async def evaluate(c: Candidate, ask: Callable[[str], Any], cfg: Dict[str, Any],
 
     # 4. 判官
     prompt = build_prompt(c)
-    dims = None
-    last_err = ""
-    for _ in range(max(1, int(cfg.get("judge_attempts", JUDGE_ATTEMPTS)))):
-        try:
-            raw = await asyncio.wait_for(
-                ask(_SYSTEM, prompt), float(cfg.get("judge_timeout", JUDGE_TIMEOUT)))
-        except Exception as e:
-            last_err = "%s: %s" % (type(e).__name__, e)
-            continue
-        dims = parse_scores(raw if isinstance(raw, str) else str(raw or ""))
-        if dims:
-            break
-        last_err = "输出不是合法 JSON 或分数越界"
+    last_err = [""]        # 用列表装，让内层函数能回写失败原因
+
+    async def _sample() -> Optional[Dict[str, Any]]:
+        """采一次判官分。解析失败/超时按 judge_attempts 重试，全失败返回 None。
+
+        注意 judge_attempts 是「解析失败重试」，不是「多次采样取中位」——
+        补采是下面单独发起的第二次独立采样，两件事别混。
+        """
+        for _ in range(max(1, int(cfg.get("judge_attempts", JUDGE_ATTEMPTS)))):
+            try:
+                raw = await asyncio.wait_for(
+                    ask(_SYSTEM, prompt), float(cfg.get("judge_timeout", JUDGE_TIMEOUT)))
+            except Exception as e:
+                last_err[0] = "%s: %s" % (type(e).__name__, e)
+                continue
+            got = parse_scores(raw if isinstance(raw, str) else str(raw or ""))
+            if got:
+                return got
+            last_err[0] = "输出不是合法 JSON 或分数越界"
+        return None
+
+    dims = await _sample()
     if not dims:
         # 判不出来 = 不说。这是刻意的：失败时说出去的每一句，事后都没法解释
-        return Verdict(False, 0.0, {}, "判官失败·%s" % last_err[:40], mode="失败", failed=True)
+        return Verdict(False, 0.0, {}, "判官失败·%s" % last_err[0][:40],
+                       mode="失败", failed=True)
 
     sc = score_of(dims)
     # risk 硬闸：不看加权总分。判官说「这条有风险」就是不说，
@@ -328,6 +349,31 @@ async def evaluate(c: Candidate, ask: Callable[[str], Any], cfg: Dict[str, Any],
     if _risk <= RISK_HARD_FLOOR:
         return Verdict(False, sc, {k: dims[k] for k in WEIGHTS},
                        "risk=%.2f 硬闸·%s" % (_risk, dims.get("reason", "")), mode="风险")
+
+    # 灰区补采：总分贴着阈值时单次采样靠不住，再采一次取平均。
+    # risk 硬闸按「任一次」算——补采那次打出低 risk 也直接不接，
+    # 两次采样里只要有一次觉得有风险就不冒险。
+    if GRAY_LOW <= sc <= GRAY_HIGH:
+        sc_first = sc
+        dims2 = await _sample()
+        if dims2:
+            sc_second = score_of(dims2)
+            _risk2 = float(dims2.get("risk", 1.0) or 0.0)
+            if _risk2 <= RISK_HARD_FLOOR:
+                logger.info("[fish][jd] 补采触发 risk 硬闸 first=%.4f second=%.4f "
+                            "risk2=%.2f → 不接", sc_first, sc_second, _risk2)
+                return Verdict(False, sc_first, {k: dims[k] for k in WEIGHTS},
+                               "补采risk=%.2f 硬闸·%s" % (_risk2, dims2.get("reason", "")),
+                               mode="风险")
+            sc = round((sc_first + sc_second) / 2.0, 4)
+            logger.info("[fish][jd] 灰区补采 补采=是 first=%.4f second=%.4f avg=%.4f "
+                        "thr=%.2f speak=%s", sc_first, sc_second, sc, thr, sc >= thr)
+        else:
+            # 补采失败就用首次分数：不能因为补采没成功就沉默或改判，
+            # 那等于让一次网络抖动决定鱼开不开口
+            logger.info("[fish][jd] 灰区补采 补采=是(失败) first=%.4f second=- avg=%.4f "
+                        "thr=%.2f speak=%s", sc_first, sc_first, thr, sc_first >= thr)
+
     ok = sc >= thr
     if ok and energy is not None:
         energy.spend(c.gid, c.now)
