@@ -32,6 +32,8 @@ from astrbot.core.message.components import At, AtAll, Image, Plain, Poke, Reply
 from .kernel import *  # noqa: F401,F403
 from . import huoren
 from . import repeat_guard
+from . import quality_gate
+from . import model_route
 
 # 被 @ / forced 时闸门拦住后的安全兜底：改写不通顺就发这个，不能静默消失。
 # 这些话不涉图、不复读、也不接任何具体话题，发出去不会二次命中闸门。
@@ -80,6 +82,9 @@ class RespondMixin:
         # 打字延迟 + 过时重判：模型已经写完，但人情上还得「打字」几秒。
         # 这几秒里群里换了话题就别发了——晚一句正确的废话，比早一句错的更伤
         if not await self._typing_gate(event, meta):
+            return
+        # 生成后质量闸：拦泛泛附和/复读/没具体接点的回复，主动发言最多重生成一次
+        if not await self._quality_gate(event, meta):
             return
         try:
             await self._decorate_impl(event)
@@ -211,6 +216,147 @@ class RespondMixin:
         except Exception as e:
             logger.warning("[fish] 打字延迟判定异常，按原样发：%s: %s", type(e).__name__, e)
             return True
+
+    async def _quality_gate(self, event, meta) -> bool:
+        """生成后质量闸：主动发言的正文必须踩到具体接点，否则不发言。
+
+        返回 True = 照常往下走（发送）；False = 已处理完（清空结果 + stop）。
+
+        主动发言被拦 → 最多重新生成一次；第二次仍不合格 → 沉默。
+        被叫（@/引用/唤醒）不因质量闸静默：改写不通顺就发安全兜底短句。
+
+        全程本地规则判断，不为质量判断新增模型调用；只有「重生成」才调主模型，
+        而且最多一次。
+        """
+        turn = event.get_extra("fish_turn")
+        if not turn:
+            return True   # 不是鱼主动发起的轮次（在场反应等），不归质量闸管
+        try:
+            res = event.get_result()
+            if not res or not getattr(res, "chain", None):
+                return True
+            # 只审正文：带图的轮次正文往往是「喏」「放这了」这种动作词，
+            # 拿文字闸去卡它会误杀一整条正常斗图
+            if any(isinstance(c, Image) for c in res.chain):
+                return True
+            raw = "".join(c.text for c in res.chain if isinstance(c, Plain))
+            if not raw.strip():
+                return True
+            gid = str(turn.get("gid") or (meta or {}).get("gid") or "")
+            prio = int(turn.get("prio") or 0)
+            solicited = prio >= 2   # 被叫/追问：不能静默消失
+            trigger = str((meta or {}).get("text") or turn.get("trigger_text") or "")
+            st = self._state(gid) if gid else None
+            recent_own = list(getattr(st, "recent_own", None) or [])[-5:]
+            ok, why = quality_gate.check(raw, trigger=trigger,
+                                         recent_own=recent_own, cfg=self.cfg)
+            if ok:
+                return True
+            logger.info("[fish][质量闸] 群 %s 拦截：%s（触发类型 %s）",
+                        gid, why, "被叫" if solicited else "主动")
+            if solicited:
+                # 被叫不能沉默：原句明显比兜底话合理就留原句，否则发安全兜底
+                keep = not (quality_gate.is_filler(raw) or quality_gate.is_meta_only(raw))
+                if keep:
+                    logger.info("[fish][质量闸] 被叫场景保留原回复：%s", why)
+                    return True
+                fb = random.choice(SAFE_FALLBACKS)
+                logger.info("[fish][质量闸] 被叫场景改发安全兜底：%s", why)
+                event.set_result(MessageEventResult(chain=[Plain(fb)]))
+                try:
+                    self.log_event("quality_fallback", gid, fb,
+                                   who=str((meta or {}).get("nick") or ""), why=why)
+                except Exception:
+                    pass
+                return True
+            # 主动发言：重生成一次。重生成只发生在本方法这一次调用内，
+            # 走完就直接定论（发送或沉默），不会带着结果回到这里再判一轮，
+            # 所以「最多一次」不需要额外计数
+            new = await self._regenerate(turn, meta, gid, raw, why)
+            if not new:
+                self._silence(event, meta, gid, why, stage="重生成失败")
+                return False
+            ok2, why2 = quality_gate.check(new, trigger=trigger,
+                                           recent_own=recent_own, cfg=self.cfg)
+            if not ok2:
+                logger.info("[fish][质量闸] 重新生成仍不合格，最终沉默：%s", why2)
+                self._silence(event, meta, gid, why2, stage="最终沉默")
+                return False
+            logger.info("[fish][质量闸] 重新生成合格，发送")
+            event.set_result(MessageEventResult(chain=[Plain(new)]))
+            try:
+                self.log_event("quality_regen", gid, new,
+                               who=str((meta or {}).get("nick") or ""), why=why)
+            except Exception:
+                pass
+            return True
+        except Exception as e:
+            # 质量闸自己抛异常不能连累正常发言：按放行处理
+            logger.warning("[fish] 质量闸异常，按原样发：%s: %s", type(e).__name__, e)
+            return True
+
+    def _silence(self, event, meta, gid: str, why: str, stage: str) -> None:
+        """主动发言最终不发：清空结果 + stop + 记账。
+
+        必须 stop：空链只是「不发」，框架看到「没发过」还会拿默认人格再答一遍，
+        群里就多出一条不是鱼说的回复。
+        """
+        try:
+            self._release_claim(self._state(meta.get("sk") or gid), meta.get("claim_tok"))
+        except Exception:
+            pass
+        event.set_result(MessageEventResult(chain=[]))
+        event.stop_event()
+        try:
+            self.log_event("quality_silence", gid, "", stage=stage, why=why)
+        except Exception:
+            try:
+                self.log_event("quality_silence", gid, "", why=why)
+            except Exception:
+                pass
+
+    async def _regenerate(self, turn, meta, gid: str, bad: str, why: str) -> str:
+        """按同一上下文重新生成一次正文。失败返回空串。
+
+        走 medium 档：质量闸拦下的正是「没想清楚」的句子，重生成要给它算力。
+        """
+        sys_p = str(turn.get("sys_prompt") or "")
+        usr_p = str(turn.get("user_prompt") or "")
+        if not sys_p or not usr_p:
+            return ""
+        hint = ("\n\n【重写要求】上一句被拦了，原因是：%s。"
+                "别再写这种话。开口前先找一个具体接点——具体的事、具体的梗、"
+                "具体的情绪或一个反问；找不到具体接点就直接输出 [PASS]。" % why)
+        try:
+            prov = await self.context.provider_manager.get_provider_by_id(
+                model_route.PROVIDER_MEDIUM)
+            if prov is None:
+                return ""
+            _t0 = time.time()
+            resp = await prov.text_chat(prompt=usr_p + hint, system_prompt=sys_p,
+                                        contexts=[])
+            # 重生成也是实打实的模型调用，必须进 token 账本（kind=chat），
+            # 否则质量闸一上线，账上就少了一大块主模型消耗
+            try:
+                us = _usage_of(resp)
+                self.memory.log_token("chat", us[0], us[1], us[2],
+                                      int((time.time() - _t0) * 1000))
+            except Exception as e:
+                logger.debug("[fish] 重生成 token 记账失败：%s", e)
+            out = (getattr(resp, "completion_text", "") or "").strip()
+        except Exception as e:
+            logger.warning("[fish] 质量闸重生成失败：%s: %s", type(e).__name__, e)
+            return ""
+        if not out or safety_guard.is_pass_signal(out) or humanize.is_silent(out):
+            return ""
+        try:
+            out = humanize.strip_periods(humanize.clean_text(
+                composer.sanitize_reply(out) or "")).strip()
+        except Exception:
+            out = out.strip()
+        if out and safety_guard.leaks_private(out):
+            return ""
+        return out[:200]
 
     def _decorate_fallback(self, event: AstrMessageEvent, meta) -> None:
         """出口异常时只做三件事：放回冷却位、PASS 检测、截断。宁可少说一句。"""

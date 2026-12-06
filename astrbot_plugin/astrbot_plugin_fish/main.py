@@ -40,6 +40,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.core.message.components import At, AtAll, Image, Plain, Poke, Reply
 
 from .fish_core import judge
+from .fish_core import model_route
 from .fish_core.refuse import refuse_reason
 from .fish_core.kernel import *  # noqa: F401,F403
 from .fish_core.runtime import RuntimeMixin
@@ -1405,7 +1406,17 @@ class FishPlugin(RuntimeMixin, AdminMixin, MediaMixin, DecisionMixin, MemoryMixi
             "gid": gid, "uid": uid, "ts": now, "ver": st.msg_ver,
             "intent_id": _intent.intent_id, "mode": _intent.mode,
             "prio": _intent.priority, "tier": _intent.tier,
+            # 质量闸重生成要用：拿同一份上下文重写，不能凭空重问一遍
+            "sys_prompt": system_prompt, "user_prompt": user_prompt,
+            "trigger_text": text,
         })
+        # 档位路由：主动插话走 medium，被叫/追问走 low。
+        # 走 event extra（框架原生机制）而不是改全局 provider 配置：
+        # 不影响其它插件和默认人格，也没有并发竞态
+        _prov, _eff, _trig = model_route.route(
+            event, prio=int(_intent.priority or 0), gid=str(gid), text=str(text or ""))
+        logger.info("[fish][路由] 群 %s 触发类型=%s provider=%s effort=%s",
+                    gid, _trig, _prov or "(默认)", _eff)
         _ru = getattr(self, "_replied_uids", {}).setdefault(gid, [])
         _ru.append((now, uid))
         del _ru[:-20]
